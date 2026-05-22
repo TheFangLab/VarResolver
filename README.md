@@ -1,4 +1,4 @@
-# VarSem Pipeline
+# VarSem
 
 **VarSem**: An LLM-Based Framework for Variant Standardization from Biomedical Text based on a Novel Canonical Representation:  
 - **ChatGPT** (OpenAI)  
