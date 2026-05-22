@@ -26,9 +26,9 @@ Supports three LLM backends:
 ### Usage
 
 Run the pipeline with:
-
+```bash
 python varsem.py
-
+```
 ## VarSem Agent Skill (agent_skills_share.zip)
 
 ### Setup Instructions
