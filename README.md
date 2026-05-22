@@ -1,6 +1,6 @@
 # VarSem Pipeline
 
-**VarSem Pipeline** is a multi‑LLM semantic analysis and processing pipeline that integrates three state‑of‑the‑art models:  
+**VarSem**: An LLM-Based Framework for Variant Standardization from Biomedical Text based on a Novel Canonical Representation:  
 - **ChatGPT** (OpenAI)  
 - **DeepSeek**  
 - **Gemini** (Google)
