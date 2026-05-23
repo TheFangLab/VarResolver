@@ -9,7 +9,7 @@ Supports three LLM backends:
 
 ### System Requirements
 
-- **Python**: 3.8 or higher
+- **Python**: 3.10 or higher
 - **Operating System**: Windows 10 or later, Linux (e.g., Ubuntu 22.04 or newer)
 - **RAM**: 512 MB
 - **Disk Space**: 8 GB free space (mainly for reference genome files)
