@@ -9,20 +9,6 @@ Supports three LLM backends:
 - **DeepSeek**
 - **Gemini** (Google)
 
-### Setup Instructions
-
-1. Download the reference file from:  
-   [https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link](https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link)
-
-2. Unzip `chromosome.zip` (hg38) into the `tool/` folder.
-
-3. Place all other files directly into `tool/`.
-
-4. Open `varsem.py` and add the API keys for the models at the specified lines:
-   - Line 551: DeepSeek API key
-   - Line 645: Gemini API key
-   - Line 634: ChatGPT API key
-
 ### System Requirements
 
 - **Python**: 3.8 or higher
@@ -37,6 +23,20 @@ Install required Python libraries using:
 pip install -r requirements.txt
 ```
 The `requirements.txt` file includes all necessary packages (e.g., `openai`, `google-generativeai`, `requests`, etc.).
+
+### Setup Instructions
+
+1. Download the reference file from:  
+   [https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link](https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link)
+
+2. Unzip `chromosome.zip` (hg38) into the `tool/` folder.
+
+3. Place all other files directly into `tool/`.
+
+4. Open `varsem.py` and add the API keys for the models at the specified lines:
+   - Line 551: DeepSeek API key
+   - Line 645: Gemini API key
+   - Line 634: ChatGPT API key
 
 ### Usage
 
