@@ -1,6 +1,4 @@
-# VarSem
-
-**VarSem**: An LLM-Based Framework for Variant Standardization from Biomedical Text based on a Novel Canonical Representation
+# VarSem: An LLM-Based Framework for Variant Standardization from Biomedical Text based on a Novel Canonical Representation
 
 ## VarSem Pipeline (pipeline)
 
@@ -70,4 +68,3 @@ Increase `max_workers` to speed up batch processing on multi‑core systems.
 4. Configure as an Agent skill according to your Agent platform.
 
 > **Note**: System requirements and dependency installation are the same as for the Pipeline version (see above).
-"""
