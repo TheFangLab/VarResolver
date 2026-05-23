@@ -2,7 +2,7 @@
 
 **VarSem**: An LLM-Based Framework for Variant Standardization from Biomedical Text based on a Novel Canonical Representation
 
-## VarSem Pipeline (pipeline_version_share.zip)
+## VarSem Pipeline (pipeline)
 
 Supports three LLM backends:
 - **ChatGPT** (OpenAI)
@@ -23,13 +23,40 @@ Supports three LLM backends:
    - Line 645: Gemini API key
    - Line 634: ChatGPT API key
 
+### System Requirements
+
+- **Python**: 3.8 or higher
+- **Operating System**: Windows 10 or later, Linux (e.g., Ubuntu 22.04 or newer)
+- **RAM**: 512 MB or less (lightweight)
+- **Disk Space**: 8 GB free space (mainly for reference genome files)
+
+### Installation Dependencies
+
+Install required Python libraries using:
+```bash
+pip install -r requirements.txt
+```
+The `requirements.txt` file includes all necessary packages (e.g., `openai`, `google-generativeai`, `requests`, etc.).
+
 ### Usage
 
 Run the pipeline with:
 ```bash
 python varsem.py
 ```
-## VarSem Agent Skill (agent_skills_share.zip)
+
+### Parallel Processing (Optional)
+
+The pipeline supports multi‑core parallel execution. To adjust the number of concurrent workers, modify the `max_workers` parameter in:
+
+- `varsem.py`
+- `tool/batch_run_varsem_tool.py`
+
+Increase `max_workers` to speed up batch processing on multi‑core systems.
+
+---
+
+## VarSem Agent Skill (Agent)
 
 ### Setup Instructions
 
@@ -40,4 +67,7 @@ python varsem.py
 
 3. Place all other files directly into `Tool/`.
 
-4. Configure as an Agent skill (e.g., place the skill folder in your Agent's skills directory or register it according to your Agent platform).
+4. Configure as an Agent skill according to your Agent platform.
+
+> **Note**: System requirements and dependency installation are the same as for the Pipeline version (see above).
+"""
