@@ -25,7 +25,7 @@ The `requirements.txt` file includes all necessary packages (e.g., `openai`, `go
 ### Setup Instructions
 
 1. Download the reference file from:  
-   [https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link](https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link)
+   [https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link](https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link) or https://github.com/TheFangLab/VarSem/tags
 
 2. Unzip `chromosome.zip` (hg38) into the `tool/` folder.
 
@@ -59,7 +59,7 @@ Increase `max_workers` to speed up batch processing on multi‑core systems.
 ### Setup Instructions
 
 1. Download the reference file from:  
-   [https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link](https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link)
+   [https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link](https://drive.google.com/drive/folders/1p-BYjwE5AFTfUo3SbvLb_suXyame9Do6?usp=drive_link) or https://github.com/TheFangLab/VarSem/tags
 
 2. Unzip `chromosome.zip` (hg38) into the `Tool/` folder.
 
