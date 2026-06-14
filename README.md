@@ -29,7 +29,7 @@ The `requirements.txt` file includes all necessary packages (e.g., `openai`, `go
 1. Download the database archive from:
    `https://github.com/TheFangLab/VarSem/releases/tag/Database`
 
-2. Extract the archive into the **pipeline** directory. The resulting directory structure should look like:
+2. Extract the archive into the **Pipeline** directory. The resulting directory structure should look like:
 
    ```
    pipeline/
