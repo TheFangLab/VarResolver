@@ -169,7 +169,7 @@ Designed for use with AI coding assistants (e.g., Cursor, Windsurf, Trae IDE) th
 1. Download the database archive from:
    [https://github.com/TheFangLab/VarSem/releases/tag/Database](https://github.com/TheFangLab/VarSem/releases/tag/Database)
 
-2. Extract the archive into the `agent_version/` directory. The resulting structure:
+2. Extract the archive into the `Agent/` directory. The resulting structure:
 
    ```
    agent_version/
