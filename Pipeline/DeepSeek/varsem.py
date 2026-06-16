@@ -386,7 +386,8 @@ def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: 
     cmd = [
         'python', 'batch_run_varsem_tool.py',
         '--input_file', os.path.join('..', model_name, final_path),
-        '--output_file', os.path.join('..', model_name, csv_filename)
+        '--output_file', os.path.join('..', model_name, csv_filename),
+        '--max_workers', str(max_workers)
     ]
 
     print(f"\n🚀 Running VARSEM standardization tool...")
