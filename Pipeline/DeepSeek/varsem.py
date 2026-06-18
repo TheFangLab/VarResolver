@@ -699,7 +699,7 @@ Final output JSON format:
       "input_description": "original_variant_description",
       "chromosome": "chromosome_number",
       "cDNA_HGVS_standardized_form": "cDNA_form",
-      "Proteinvariant_HGVS_standardized_form": "pProtein_form",## Warning: If both cDNA_HGVS_standardized_form and Proteinvariant_HGVS_standardized_form exist, check: (p_coordinate * 3 - 2) < cdna_coordinate < (p_coordinate * 3). If not met, keep only Proteinvariant_HGVS_standardized_form.
+      "Proteinvariant_HGVS_standardized_form": "pProtein_form",## Warning: For SNVs only, if both forms exist and (p_coordinate * 3 - 2) <= cdna_coordinate <= (p_coordinate * 3) is not met, keep only Proteinvariant_HGVS_standardized_form; for non-SNVs, bypass this check and directly populate cDNA_HGVS_standardized_form.
       "mDNA_HGVS_standardized_form": "mDNA_form",
       "gDNA_standardized_form": "gDNA_form",
       "type": "HGVS"
