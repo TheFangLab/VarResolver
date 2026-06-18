@@ -930,10 +930,10 @@ class ProteinVariantParser:
                 variant_dict['cdna_predictions'] = cdna_predictions
 
                 results.append(variant_dict)
-                print(f"\u2713 Successfully parsed: {variant_str}")
+                print(f"OK Successfully parsed: {variant_str}")
 
             except Exception as e:
-                print(f"\u2717 Failed to parse {variant_str}: {str(e)}")
+                print(f"FAIL Failed to parse {variant_str}: {str(e)}")
                 results.append({
                     'original_string': variant_str,
                     'error': str(e),

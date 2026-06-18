@@ -2116,6 +2116,13 @@ def find_cDNA_location(df,cdna_info, NM_input):
             if nm.split(".")[0] != NM_input.split(".")[0]:
                 continue
         index = np.where(df_np[:,0]==nm)[0]
+
+        # Skip transcripts on non-standard chromosomes (NW_/NT_/NC_ contig accessions)
+        # that the downstream FastaReader cannot handle
+        chromosome = str(df_np[index][0][3])
+        if re.match(r'^(NW_|NT_|NC_|NG_|NM_|NR_|XM_|XR_)', chromosome):
+            continue
+
         if df_np[index][0][6] == '+':
             exon_index = np.where(df_np[index][:, 2]=='exon')[0]
             exon_seq = df_np[index][exon_index]

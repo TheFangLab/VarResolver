@@ -2206,6 +2206,24 @@ def run_normalize_plus(results_list , data):
         gDNA_standardized_form = data.get("gDNA_standardized_form")
         transcription_id = data.get("transcription_id")
         results = None
+
+        # Normalize stop codon in 3-letter code: p.Arg45* → p.Arg45Ter, p.Arg45X → p.Arg45Ter
+        # 1-letter code (e.g. p.S45*, p.S45X) stays unchanged
+        if Proteinvariant_HGVS_standardized_form:
+            Proteinvariant_HGVS_standardized_form = re.sub(
+                r'(p\.[A-Z][a-z]{2}\d+)[*X]',
+                r'\1Ter',
+                Proteinvariant_HGVS_standardized_form
+            )
+
+        # Clean up Proteinvariant_HGVS_standardized_form
+        if Proteinvariant_HGVS_standardized_form and "fs" in Proteinvariant_HGVS_standardized_form:
+            Proteinvariant_HGVS_standardized_form = ""
+        elif (cDNA_HGVS_standardized_form and Proteinvariant_HGVS_standardized_form and
+              not re.match(r'^p\.[A-Z]\d+[A-Z]$', Proteinvariant_HGVS_standardized_form) and
+              not re.match(r'^p\.[A-Z][a-z]{2}\d+[A-Z][a-z]{2}$', Proteinvariant_HGVS_standardized_form)):
+            Proteinvariant_HGVS_standardized_form = ""
+
         if cDNA_HGVS_standardized_form != "":
 
             try:
@@ -2355,22 +2373,6 @@ def process_row(i, row_dict):
         return pd.DataFrame()
 
 
-def _get_variant_description_from_obj(obj):
-    """Determine the output variant description from a JSON object.
-    Priority: cDNA > Protein > mDNA > gDNA
-    Follows the same logic as single-mode run_varsem_tool.py
-    """
-    if obj.get("cDNA_HGVS_standardized_form", ""):
-        return obj["cDNA_HGVS_standardized_form"]
-    elif obj.get("Proteinvariant_HGVS_standardized_form", ""):
-        return obj["Proteinvariant_HGVS_standardized_form"]
-    elif obj.get("mDNA_HGVS_standardized_form", ""):
-        return obj["mDNA_HGVS_standardized_form"]
-    elif obj.get("gDNA_standardized_form", ""):
-        return obj["gDNA_standardized_form"]
-    return ""
-
-
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--input_file', required=True, help='Path to input JSON file (array of objects)')
@@ -2446,41 +2448,29 @@ if __name__ == '__main__':
 
         # Read CSV and group by index
         csv_df = pd.read_csv(output_path)
-        grouped = csv_df.groupby('index')
-
-        for obj in json_data:
-            obj_idx = obj.get('index')
-            if obj_idx is None or obj_idx not in grouped.groups:
-                continue
-            obj_vd = _get_variant_description_from_obj(obj)
-            if not obj_vd:
-                continue
-
-            rows = grouped.get_group(obj_idx).copy()
-            # Further filter by matching Variant Description
-            rows = rows[rows['Variant Description'] == obj_vd]
-            if rows.empty:
-                continue
-
-            # Drop unnecessary columns
-            for c in ['index', 'input_description', 'Ref_Seq', 'Variant']:
-                if c in rows.columns:
-                    rows = rows.drop(columns=[c])
-
-            # Rename columns to match single-mode format
-            rows = rows.rename(columns={
-                'Gene Symbol': 'Gene',
-                'Chromosome': 'Chr',
-                'Reference': 'Ref',
-                'Alternate': 'Alt'
-            })
-
-            # Select only the standard columns in the right order
-            std_cols = ['Gene', 'Variant Description', 'Transcript', 'Chr',
-                        'Start', 'End', 'Ref', 'Alt', 'Protein', 'Strand']
-            available_cols = [c for c in std_cols if c in rows.columns]
-            std_list = rows[available_cols].to_dict(orient='records')
-            obj['standardization'] = std_list
+        for idx_val, group in csv_df.groupby('index'):
+            # Find matching JSON object by index
+            for obj in json_data:
+                if obj.get('index') == idx_val:
+                    rows = group.copy()
+                    # Drop unnecessary columns
+                    for c in ['index', 'input_description', 'Ref_Seq', 'Variant']:
+                        if c in rows.columns:
+                            rows = rows.drop(columns=[c])
+                    # Rename columns to match single-mode format
+                    rows = rows.rename(columns={
+                        'Gene Symbol': 'Gene',
+                        'Chromosome': 'Chr',
+                        'Reference': 'Ref',
+                        'Alternate': 'Alt'
+                    })
+                    # Select only the standard columns in the right order
+                    std_cols = ['Gene', 'Variant Description', 'Transcript', 'Chr',
+                                'Start', 'End', 'Ref', 'Alt', 'Protein', 'Strand']
+                    available_cols = [c for c in std_cols if c in rows.columns]
+                    std_list = rows[available_cols].to_dict(orient='records')
+                    obj['standardization'] = std_list
+                    break
 
         # Save merged JSON alongside the CSV
         json_output_path = output_path.replace('.csv', '.json')
