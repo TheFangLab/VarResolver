@@ -2329,6 +2329,23 @@ for i in range(len(data)):
         gDNA_standardized_form = data[i].get("gDNA_standardized_form")
         transcription_id = data[i].get("transcription_id")
 
+        # Normalize stop codon in 3-letter code: p.Arg45* → p.Arg45Ter, p.Arg45X → p.Arg45Ter
+        # 1-letter code (e.g. p.S45*, p.S45X) stays unchanged
+        if Proteinvariant_HGVS_standardized_form:
+            Proteinvariant_HGVS_standardized_form = re.sub(
+                r'(p\.[A-Z][a-z]{2}\d+)[*X]',
+                r'\1Ter',
+                Proteinvariant_HGVS_standardized_form
+            )
+
+        # Clean up Proteinvariant_HGVS_standardized_form
+        if Proteinvariant_HGVS_standardized_form and "fs" in Proteinvariant_HGVS_standardized_form:
+            Proteinvariant_HGVS_standardized_form = ""
+        elif (cDNA_HGVS_standardized_form and Proteinvariant_HGVS_standardized_form and
+              not re.match(r'^p\.[A-Z]\d+[A-Z]$', Proteinvariant_HGVS_standardized_form) and
+              not re.match(r'^p\.[A-Z][a-z]{2}\d+[A-Z][a-z]{2}$', Proteinvariant_HGVS_standardized_form)):
+            Proteinvariant_HGVS_standardized_form = ""
+
         if cDNA_HGVS_standardized_form != "":
 
             try:
