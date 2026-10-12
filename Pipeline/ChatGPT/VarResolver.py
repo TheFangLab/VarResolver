@@ -10,23 +10,22 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import queue
 import subprocess
 import re
-
+import re
+from openai import OpenAI
+from datetime import datetime
+from typing import Optional, Dict, Any
 # ----------------------------- Core classes (unchanged) --------------------------------
 from google import genai
 from google.genai import types
 
 
-class GeminiReasoner:
+class OpenAIReasoner:
     def __init__(self, api_key: str, base_url: Optional[str] = None):
         """
-        base_url is kept for interface compatibility, but is not required
-        for the standard Gemini client.
+        Initializes the OpenAI client.
+        If base_url is provided, it will be used (e.g., for custom gateways).
         """
-        if base_url:
-            self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(base_url=base_url))
-        else:
-            self.client = genai.Client(api_key=api_key)
-
+        self.client = OpenAI(api_key=api_key, base_url=base_url)
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
 
     def count_tokens(self, text: str) -> int:
@@ -43,14 +42,15 @@ class GeminiReasoner:
         self,
         prompt: str,
         system_prompt: Optional[str] = None,
-        model: str = "gemma-4-31b-it",
-        temperature: float = 0.3,
+        model: str = "o3-mini",          # Use a model that supports reasoning
         max_tokens: int = 10000,
         stream: bool = True,
         silent: bool = True,
-    ) -> dict:
+    ) -> Dict[str, Any]:
+        # Build the final input (system prompt + user prompt)
         full_content = self._build_full_content(prompt, system_prompt)
 
+        # Count input tokens
         input_tokens = self.count_tokens(prompt)
         if system_prompt:
             input_tokens += self.count_tokens(system_prompt)
@@ -58,18 +58,16 @@ class GeminiReasoner:
         try:
             if stream:
                 return self._stream_reasoning(
-                    full_content=full_content,
+                    user_prompt=full_content,
                     model=model,
-                    temperature=temperature,
                     max_tokens=max_tokens,
                     input_tokens=input_tokens,
                     silent=silent,
                 )
             else:
                 return self._non_stream_reasoning(
-                    full_content=full_content,
+                    user_prompt=full_content,
                     model=model,
-                    temperature=temperature,
                     max_tokens=max_tokens,
                     input_tokens=input_tokens,
                 )
@@ -86,25 +84,24 @@ class GeminiReasoner:
 
     def _stream_reasoning(
         self,
-        full_content: str,
+        user_prompt: str,
         model: str,
-        temperature: float,
         max_tokens: int,
         input_tokens: int,
         silent: bool,
     ) -> Dict[str, Any]:
-        response_stream = self.client.models.generate_content_stream(
-            model=model,
-            contents=full_content,
-            config=types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(
-                    thinking_level="high",
-                    include_thoughts=True,
-                ),
-                max_output_tokens=max_tokens,
-                temperature=temperature,
-            ),
-        )
+        # Prepare common parameters for the Responses API
+        params = {
+            "model": model,
+            "input": user_prompt,
+            "max_output_tokens": max_tokens,
+            "stream": True,
+        }
+        # Add reasoning effort for models that support it
+        if model.startswith("o3") or model.startswith("o1"):
+            params["reasoning"] = {"effort": "high"}
+
+        response_stream = self.client.responses.create(**params)
 
         reasoning_content = ""
         final_answer = ""
@@ -115,36 +112,33 @@ class GeminiReasoner:
 
         in_thought = False
 
-        for chunk in response_stream:
-            if not getattr(chunk, "candidates", None):
-                continue
+        # Iterate over server-sent events
+        for event in response_stream:
+            # Different event types in Responses API
+            event_type = getattr(event, "type", None)
 
-            candidate = chunk.candidates[0]
-            content = getattr(candidate, "content", None)
-            if not content or not getattr(content, "parts", None):
-                continue
+            if event_type == "response.reasoning_text.delta":
+                delta = getattr(event, "delta", "")
+                reasoning_content += delta
+                if not silent:
+                    if not in_thought:
+                        print("\n[Thinking]\n", end="")
+                        in_thought = True
+                    print(delta, end="", flush=True)
 
-            for part in content.parts:
-                text = getattr(part, "text", None)
-                if not text:
-                    continue
+            elif event_type == "response.output_text.delta":
+                delta = getattr(event, "delta", "")
+                final_answer += delta
+                if not silent:
+                    if in_thought:
+                        print("\n\n[Answer]\n", end="")
+                        in_thought = False
+                    print(delta, end="", flush=True)
 
-                is_thought = bool(getattr(part, "thought", False))
-
-                if is_thought:
-                    reasoning_content += text
-                    if not silent:
-                        if not in_thought:
-                            print("\n[Thinking]\n", end="")
-                            in_thought = True
-                        print(text, end="", flush=True)
-                else:
-                    final_answer += text
-                    if not silent:
-                        if in_thought:
-                            print("\n\n[Answer]\n", end="")
-                            in_thought = False
-                        print(text, end="", flush=True)
+            # Optionally handle final usage (not always available streaming)
+            elif event_type == "response.completed":
+                # You might capture usage stats if needed
+                pass
 
         if not silent:
             print("\n" + "-" * 40)
@@ -167,41 +161,35 @@ class GeminiReasoner:
 
     def _non_stream_reasoning(
         self,
-        full_content: str,
+        user_prompt: str,
         model: str,
-        temperature: float,
         max_tokens: int,
         input_tokens: int,
     ) -> Dict[str, Any]:
-        response = self.client.models.generate_content(
-            model=model,
-            contents=full_content,
-            config=types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(
-                    thinking_level="high",
-                    include_thoughts=True,
-                ),
-                max_output_tokens=max_tokens,
-                temperature=temperature,
-            ),
-        )
+        params = {
+            "model": model,
+            "input": user_prompt,
+            "max_output_tokens": max_tokens,
+            "stream": False,
+        }
+        if model.startswith("o3") or model.startswith("o1"):
+            params["reasoning"] = {"effort": "high"}
 
+        response = self.client.responses.create(**params)
+
+        # Extract reasoning and answer from response output items
         reasoning_content = ""
         final_answer = ""
 
-        if getattr(response, "candidates", None):
-            candidate = response.candidates[0]
-            content = getattr(candidate, "content", None)
-            if content and getattr(content, "parts", None):
-                for part in content.parts:
-                    text = getattr(part, "text", None)
-                    if not text:
-                        continue
-
-                    if getattr(part, "thought", False):
-                        reasoning_content += text
-                    else:
-                        final_answer += text
+        for item in response.output:
+            if item.type == "reasoning":
+                # Reasoning text is usually in item.summary or item.text
+                reasoning_content += getattr(item, "text", "")
+            elif item.type == "message":
+                # Answer appears as a message from the assistant
+                for content in item.content:
+                    if content.type == "output_text":
+                        final_answer += content.text
 
         reasoning_tokens = self.count_tokens(reasoning_content)
         answer_tokens = self.count_tokens(final_answer)
@@ -275,6 +263,40 @@ class ProgressDisplay:
             f"\rProgress: [██████████████████████████████] 100.0% | ✅ Done: {completed}/{total} | ❌ Failed: {failed} | 🎉 Total time: {elapsed:.1f}s                                \n")
         sys.stdout.flush()
 
+
+def find_abstract_span(text: str, variant: dict):
+    if not isinstance(text, str) or not isinstance(variant, dict):
+        return None, None
+    candidates = []
+    for field in ("input_description", "Proteinvariant_HGVS_standardized_form",
+                  "cDNA_HGVS_standardized_form", "gDNA_standardized_form",
+                  "mDNA_HGVS_standardized_form"):
+        value = variant.get(field)
+        if isinstance(value, str) and value.strip() and value.strip() not in candidates:
+            candidates.append(value.strip())
+    for candidate in list(candidates):
+        for fragment in re.findall(
+            r"(?<![A-Za-z0-9])(?:[+-]?\d+\s*[ACGT]\s*(?:--?>|>|/)\s*[ACGT])",
+            candidate,
+            flags=re.IGNORECASE,
+        ):
+            if fragment not in candidates:
+                candidates.append(fragment)
+    candidates.sort(key=len, reverse=True)
+    for candidate in candidates:
+        match = re.search(re.sub(r"\\s+", r"\\s+", re.escape(candidate)), text, re.IGNORECASE)
+        if match:
+            return match.start(), match.end()
+    compact = lambda value: [(char.lower(), pos) for pos, char in enumerate(value) if char.isalnum()]
+    compact_text = compact(text)
+    compact_text_string = "".join(char for char, _ in compact_text)
+    for candidate in candidates:
+        compact_candidate = "".join(char for char, _ in compact(candidate))
+        match = re.search(re.escape(compact_candidate), compact_text_string) if compact_candidate else None
+        if match:
+            return compact_text[match.start()][1], compact_text[match.end() - 1][1] + 1
+    return None, None
+
 def save_results_to_json(results, output_path):
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, 'w', encoding='utf-8') as f:
@@ -290,7 +312,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
     - token usage and cost fields (for statistics)
     - error (if any)
     """
-    idx, text = item_info
+    idx, text, item_order = item_info
     try:
         prompt = prompt_rule + text
         start_time = time.time()
@@ -314,6 +336,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
                     for v in variants:
                         flat_variant = v.copy()
                         flat_variant["index"] = idx
+                        flat_variant["abstract_start"], flat_variant["abstract_end"] = find_abstract_span(text, flat_variant)
                         variant_list.append(flat_variant)
                 else:
                     variant_list = []
@@ -324,6 +347,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
         # Return structure for statistics (still needed for progress)
         current_result = {
             "index": idx,
+            "_batch_order": item_order,
             "variants": variant_list,      # flattened list of variant objects
             "error": None,
             "processing_time_seconds": round(elapsed, 6),
@@ -340,6 +364,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
     except Exception as e:
         error_result = {
             "index": idx,
+            "_batch_order": item_order,
             "variants": [],
             "error": str(e),
             "timestamp": datetime.now().isoformat(),
@@ -350,7 +375,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
         return error_result
 
 
-def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: str,
+def batch_process(json_file_path: str, reasoner: OpenAIReasoner, prompt_rule: str,
                   model: str, max_workers: int = 24, save_interval: int = 1000):
     """
     Batch process a JSON file (format: [{"index": ..., "text": ...}]).
@@ -366,7 +391,7 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
         items = []
         for item in data:
             if "index" in item and "text" in item:
-                items.append((item["index"], item["text"]))
+                items.append((item["index"], item["text"], len(items)))
             else:
                 print(f"⚠️ Skipping invalid item: missing 'index' or 'text' field -> {item}")
         if not items:
@@ -417,8 +442,8 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
                     total_reasoning_tokens += result.get("reasoning_tokens", 0)
                     total_answer_tokens += result.get("answer_tokens", 0)
                     total_cost += result.get("estimated_cost_usd", 0)
-                    # Extend the flat array with variants from this item
-                    all_flattened_variants.extend(result.get("variants", []))
+                    # Flatten after all futures complete so input/JSON order,
+                    # rather than completion timing, controls var_index.
 
                 # Incremental save (full per‑item details, useful for debugging)
                 if len(all_results) - last_save_count >= save_interval:
@@ -431,6 +456,7 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
                 item = future_to_item[future]
                 error_result = {
                     "index": item[0],
+                    "_batch_order": item[2],
                     "variants": [],
                     "error": str(e),
                     "timestamp": datetime.now().isoformat(),
@@ -442,7 +468,22 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
 
     progress.finish()
 
-    # Save final flattened JSON array
+    all_results.sort(key=lambda result: result.get("_batch_order", 0))
+    all_flattened_variants = [
+        variant
+        for result in all_results
+        if not result.get("error")
+        for variant in result.get("variants", [])
+    ]
+
+    # Assign a unique identity to every flattened LLM variant.  ``index`` is
+    # the source-text/item index and is intentionally not unique when one
+    # abstract contains multiple variants; ``var_index`` is the stable key
+    # shared by A.json, B.csv and the merged C.json.
+    for var_index, variant in enumerate(all_flattened_variants, start=1):
+        variant["var_index"] = var_index
+
+    # Save final flattened JSON array (A.json)
     time_stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     final_path = f"./output/batch_results_{time_stamp}.json"
     save_results_to_json(all_flattened_variants, final_path)
@@ -473,16 +514,16 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
     tool_dir = os.path.abspath(os.path.join(script_dir, '..', 'src'))
     model_name = os.path.basename(script_dir)
 
-    # Build command: python run_varsem_tool.py --file_path "../<json_filename>" --csv_name <csv_filename>
+    # Build command: python run_VarResolver_tool.py --file_path "../<json_filename>" --csv_name <csv_filename>
     csv_filename = f"./output/batch_results_{time_stamp}.csv"
     cmd = [
-        'python', 'batch_run_varsem_tool.py',
+        'python', 'batch_run_VarResolver_tool.py',
         '--input_file', os.path.join('..', model_name, final_path),
         '--output_file', os.path.join('..', model_name, csv_filename),
         '--max_workers', str(max_workers)
     ]
 
-    print(f"\n🚀 Running VARSEM standardization tool...")
+    print(f"\n🚀 Running VarResolver standardization tool...")
     print(f"Command: {' '.join(cmd)}")
     print(f"Working directory: {tool_dir}")
 
@@ -496,7 +537,9 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
         encoding='utf-8',
         errors='ignore'
     )
-
+    # Read and print each line of output in real-time
+    # for line in process.stdout:
+    #     print(line, end='')  # real-time print
     # Wait and capture output
     stdout, _ = process.communicate()
     if process.returncode == 0:
@@ -506,8 +549,8 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
         print(stdout)
 
 # ----------------------------- Single processing function --------------------------------
-def single_process(reasoner: GeminiReasoner, prompt_rule: str, model: str):
-    """Real-time single processing with JSON validation and optional VARSEM standardization"""
+def single_process(reasoner: OpenAIReasoner, prompt_rule: str, model: str):
+    """Real-time single processing with JSON validation and optional VarResolver standardization"""
     print("\n📝 Entering single processing mode (type 'exit' or 'quit' to return to menu)")
     while True:
         print("\n" + "-" * 40)
@@ -574,19 +617,19 @@ def single_process(reasoner: GeminiReasoner, prompt_rule: str, model: str):
                         json.dump(variants, f, ensure_ascii=False, indent=2)
                     print(f"✅ Saved {len(variants)} variant(s) to: {json_filename}")
 
-                    # --- Call VARSEM tool ---
+                    # --- Call VarResolver tool ---
                     script_dir = os.path.dirname(os.path.abspath(__file__))
                     tool_dir = os.path.abspath(os.path.join(script_dir, '..', 'src'))
                     model_name = os.path.basename(script_dir)
 
-                    # Build command: python run_varsem_tool.py --file_path "../<json_filename>" --csv_name <csv_filename>
+                    # Build command: python run_VarResolver_tool.py --file_path "../<json_filename>" --csv_name <csv_filename>
                     cmd = [
-                        'python', 'run_varsem_tool.py',
+                        'python', 'run_VarResolver_tool.py',
                         '--file_path', os.path.join('..', model_name, json_filename),
                         '--csv_name', os.path.join('..', model_name, csv_filename)
                     ]
 
-                    print(f"\n🚀 Running VARSEM standardization tool...")
+                    print(f"\n🚀 Running VarResolver standardization tool...")
                     print(f"Command: {' '.join(cmd)}")
                     print(f"Working directory: {tool_dir}")
 
@@ -619,11 +662,11 @@ def single_process(reasoner: GeminiReasoner, prompt_rule: str, model: str):
 # ----------------------------- Main function with mode selection --------------------------------
 def get_api_key():
     """Get API key: first from environment variable, else manual input"""
-    key = os.getenv("GEMINI_API_KEY")
+    key = os.getenv("OPENAI_API_KEY")
     if key:
         return key
-    print("Environment variable GEMINI_API_KEY not set")
-    key = input("Please enter your GEMINI API key: ").strip()
+    print("Environment variable OPENAI_API_KEY not set")
+    key = input("Please enter your OpenAI API key: ").strip()
     if not key:
         print("❌ API key cannot be empty. Exiting.")
         sys.exit(1)
@@ -631,7 +674,7 @@ def get_api_key():
 
 def main():
     max_workers = 1
-    model = "gemini-3.1-pro-preview" ###gemma-4-31B-it
+    model = "gpt-5.5" ###gemma-4-31B-it
     # Check dependencies
     try:
         import tiktoken
@@ -653,7 +696,7 @@ def main():
 
 - `region` options: codon, intron, exon, 5_prime, 3_prime, UNK
 - `index`: If region is codon/intron/exon, fill specific number (multi-digit connected by underscores, e.g., 300_301); if 5_prime or 3_prime, fill "UNK" (or UNK per context)
-- `relative_index`: Position relative to that region (e.g., 5th site in exon5 write as 5; upstream 4bp write as -4; 2nd base of codon write as 2; final site of exon4 write as -1; 20-22th deletion write as 20_22; first site of exon4 if unknown write UNK)
+- `relative_index`: Position relative to that region (e.g., 5th site in exon5 write as 5; upstream 4bp write as -4; 2nd base of codon write as 2; final site of exon4 write as -1; 20-22th deletion write as 20_22; first site of exon4 is +1; if unknown write UNK)
 - 'variant':
   - Single nucleotide: snv_A>G
   - Complete codon substitution: snv_CGA>TGA (if available, rather than snv_T>G)
@@ -829,7 +872,7 @@ Now, please process the following input (you have many steps, execute quickly, e
 
     # Initialize reasoner
     try:
-        reasoner = GeminiReasoner(api_key=api_key)
+        reasoner = OpenAIReasoner(api_key=api_key)
         print("✅ Gemini client initialized successfully\n")
     except Exception as e:
         print(f"❌ Initialization failed: {e}")

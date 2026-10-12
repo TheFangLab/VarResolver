@@ -7,14 +7,30 @@ import re
 from run_function_new import normalize_variant_final as _normalize_variant_final_raw
 
 
-# Cache for normalize_variant_final: keyed by (gene_symbol, cDNA_input)
-# This avoids redundant calls when multiple transcripts resolve to the same HGVS
+# Cache for normalize_variant_final.  The protein-only path has
+# ``cDNA_input=None`` for every protein variant, so a key containing only
+# (gene, cDNA_input) incorrectly reuses the first protein result for all later
+# variants of that gene (e.g. APP p.Gly37Asp -> p.Val642Phe).  Include every
+# normalization input in the key.
 _NVF_CACHE: dict = {}
 
 
+def _cache_value(value):
+    """Return a stable, hashable representation for a cache-key value."""
+    try:
+        hash(value)
+        return value
+    except TypeError:
+        return repr(value)
+
+
 def normalize_variant_final(genesymbol=None, cDNA_input=None, **kwargs):
-    """Wrapper with result caching: identical (gene_symbol, cDNA_input) reuses prior result."""
-    key = (genesymbol, cDNA_input)
+    """Cache only calls with identical complete normalization inputs."""
+    key = (
+        _cache_value(genesymbol),
+        _cache_value(cDNA_input),
+        tuple(sorted((name, _cache_value(value)) for name, value in kwargs.items())),
+    )
     if key in _NVF_CACHE:
         cached = _NVF_CACHE[key]
         return cached.copy() if cached is not None else None
@@ -2356,7 +2372,11 @@ def process_row(i, row_dict):
     #     return pd.DataFrame()
 
     input_description = row_dict['input_description']
-    index = row_dict['index']
+    # ``index`` identifies the source text and may be shared by many
+    # variants.  ``var_index`` is the unique per-variant key assigned by the
+    # batch LLM stage; retain the fallback for older A.json files.
+    index = row_dict.get('index')
+    var_index = row_dict.get('var_index', index)
 
     results_list = []
     results_list = run_normalize_plus(results_list, row_dict)
@@ -2364,13 +2384,74 @@ def process_row(i, row_dict):
     if results_list:
         # Merge all prediction results for this row
         final_df = pd.concat(results_list, ignore_index=True)
-        # Insert index column at the front
-        final_df.insert(0, 'index', index)
+        # Keep both source-item index and the unique variant identity in B.csv.
+        final_df.insert(0, 'var_index', var_index)
+        final_df.insert(1, 'index', index)
         final_df['input_description'] = input_description
+        # These spans are assigned while the LLM still has the complete source
+        # abstract.  Carry them into B.csv so every stage retains a direct
+        # pointer back to the original mention.
+        final_df['abstract_start'] = row_dict.get('abstract_start')
+        final_df['abstract_end'] = row_dict.get('abstract_end')
         return final_df
     else:
         # No prediction results, return empty DataFrame
         return pd.DataFrame()
+
+
+def merge_standardization_results(json_data, csv_df):
+    """Attach B.csv rows to their A.json variant using ``var_index``.
+
+    The legacy ``index`` field identifies the source text and can therefore be
+    shared by several variants.  ``var_index`` is preferred whenever present;
+    the fallback keeps older batch files readable.
+    """
+    join_column = 'var_index' if 'var_index' in csv_df.columns else 'index'
+    # C.json has a stable top-level cDNA attribute for protein-HGVS and
+    # VarLingua records, including variants that cannot be normalized to a
+    # genomic location. The value is filled from B.csv below when a normalized
+    # cDNA is found.
+    def requires_cdna(obj):
+        return bool(obj.get('Proteinvariant_HGVS_standardized_form')) or obj.get('type') == 'VarLingua'
+
+    for obj in json_data:
+        if requires_cdna(obj):
+            obj['cDNA'] = obj.get('cDNA_HGVS_standardized_form') or ''
+    if join_column not in csv_df.columns:
+        return json_data
+
+    for key_val, group in csv_df.groupby(join_column, sort=True):
+        for obj in json_data:
+            if obj.get(join_column) == key_val:
+                rows = group.copy()
+                for column in ['var_index', 'index', 'input_description', 'Ref_Seq']:
+                    if column in rows.columns:
+                        rows = rows.drop(columns=[column])
+                rows = rows.rename(columns={
+                    'Gene Symbol': 'Gene',
+                    'Chromosome': 'Chr',
+                    'Reference': 'Ref',
+                    'Alternate': 'Alt'
+                })
+                std_cols = ['Gene', 'Variant Description', 'Transcript', 'Chr',
+                            'Start', 'End', 'Ref', 'Alt', 'Protein', 'Strand']
+                available_cols = [column for column in std_cols if column in rows.columns]
+                standardized_rows = rows[available_cols].to_dict(orient='records')
+                # B.csv already exposes the normalized cDNA notation as
+                # ``Variant``.  C.json uses an explicit ``cDNA`` attribute
+                # whenever its source A.json record is protein-HGVS or
+                # VarLingua, so consumers need not infer it from a display
+                # field.
+                if requires_cdna(obj):
+                    cdna_values = group['Variant'].tolist() if 'Variant' in group.columns else []
+                    nonempty_cdna_values = [value for value in cdna_values if value]
+                    if nonempty_cdna_values:
+                        obj['cDNA'] = nonempty_cdna_values[0]
+                    for result, cdna in zip(standardized_rows, cdna_values):
+                        result['cDNA'] = cdna
+                obj['standardization'] = standardized_rows
+                break
+    return json_data
 
 
 if __name__ == '__main__':
@@ -2388,6 +2469,13 @@ if __name__ == '__main__':
 
     if not isinstance(data, list):
         print("ERROR: Input file must contain a JSON array.")
+
+    # A.json may come from an older LLM batch exporter and lack the unique
+    # per-variant key.  Assign it from the actual JSON order (and normalize
+    # any stale values) before workers create B.csv rows.
+    for var_index, row in enumerate(data, start=1):
+        if isinstance(row, dict):
+            row['var_index'] = var_index
 
 
     # Prepare tasks: use enumeration index as first parameter (or use existing 'index' field from the row)
@@ -2429,53 +2517,46 @@ if __name__ == '__main__':
                         print("\n[Auto Save] No prediction results yet, skip saving")
                     last_save_time = current_time
 
-    # Final merge of all results and export
-    if all_results:
-        output_path = args.output_file
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        final_all = pd.concat(all_results, ignore_index=True)
-        # Sort by index column in ascending order
-        if 'index' in final_all.columns:
-            final_all = final_all.sort_values(by='index').reset_index(drop=True)
-        final_all.to_csv(output_path, index=False)
-        print(f"\nPrediction complete! Processed {len(data)} rows, obtained {len(final_all)} prediction results.")
-        print(f"Final results saved to {output_path}")
+    # Final merge of all results and export.  Even when no variant can be
+    # normalized, emit an empty B.csv and a C.json containing the clean A.json
+    # objects so the three-stage contract remains intact.
+    output_path = args.output_file
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    final_all = pd.concat(all_results, ignore_index=True) if all_results else pd.DataFrame()
+    # Preserve the A.json order in B.csv.  var_index is the authoritative key;
+    # fall back to the legacy source-item index for old inputs.
+    sort_column = 'var_index' if 'var_index' in final_all.columns else 'index'
+    if sort_column in final_all.columns:
+        final_all = final_all.sort_values(by=sort_column).reset_index(drop=True)
 
-        # === Merge CSV standardization results into JSON ===
-        # Re-read the original JSON to get clean objects (data may have been modified)
-        with open(args.input_file, 'r', encoding='utf-8') as f:
-            json_data = json.load(f)
+    # B.csv is the user-facing normalization table.  Keep its schema stable
+    # while including the source-abstract character span assigned in A.json.
+    csv_columns = [
+        'var_index', 'index', 'Gene Symbol', 'Variant Description',
+        'Transcript', 'Chromosome', 'Start', 'End', 'Variant',
+        'Reference', 'Alternate', 'Protein', 'Strand',
+        'abstract_start', 'abstract_end'
+    ]
+    for column in csv_columns:
+        if column not in final_all.columns:
+            final_all[column] = ''
+    csv_output = final_all[csv_columns]
+    csv_output.to_csv(output_path, index=False)
+    print(f"\nPrediction complete! Processed {len(data)} rows, obtained {len(final_all)} prediction results.")
+    print(f"Final results saved to {output_path}")
 
-        # Read CSV and group by index
-        csv_df = pd.read_csv(output_path)
-        for idx_val, group in csv_df.groupby('index'):
-            # Find matching JSON object by index
-            for obj in json_data:
-                if obj.get('index') == idx_val:
-                    rows = group.copy()
-                    # Drop unnecessary columns
-                    for c in ['index', 'input_description', 'Ref_Seq', 'Variant']:
-                        if c in rows.columns:
-                            rows = rows.drop(columns=[c])
-                    # Rename columns to match single-mode format
-                    rows = rows.rename(columns={
-                        'Gene Symbol': 'Gene',
-                        'Chromosome': 'Chr',
-                        'Reference': 'Ref',
-                        'Alternate': 'Alt'
-                    })
-                    # Select only the standard columns in the right order
-                    std_cols = ['Gene', 'Variant Description', 'Transcript', 'Chr',
-                                'Start', 'End', 'Ref', 'Alt', 'Protein', 'Strand']
-                    available_cols = [c for c in std_cols if c in rows.columns]
-                    std_list = rows[available_cols].to_dict(orient='records')
-                    obj['standardization'] = std_list
-                    break
+    # === Merge CSV standardization results into JSON ===
+    # Use the augmented A.json objects loaded above so var_index is present in
+    # C.json even when the input file predates this identity field.
+    json_data = [dict(row) for row in data]
 
-        # Save merged JSON alongside the CSV
-        json_output_path = output_path.replace('.csv', '.json')
-        with open(json_output_path, 'w', encoding='utf-8') as f:
-            json.dump(json_data, f, ensure_ascii=False, indent=2)
-        print(f"Merged JSON saved to {json_output_path}")
-    else:
-        print("\nNo prediction results generated, output file not created.")
+    # Merge from the full internal frame so C.json retains Start/End and other
+    # standardization fields even though those columns are intentionally not
+    # exposed in B.csv.
+    json_data = merge_standardization_results(json_data, final_all)
+
+    # Save C.json separately so A.json remains the clean LLM output.
+    json_output_path = output_path.replace('.csv', '_merged.json')
+    with open(json_output_path, 'w', encoding='utf-8') as f:
+        json.dump(json_data, f, ensure_ascii=False, indent=2)
+    print(f"Merged JSON saved to {json_output_path}")

@@ -1,0 +1,102 @@
+[
+  {
+    "genesymbol": "APP",
+    "transcription_id": "",
+    "input_description": "K670N",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "",
+    "Proteinvariant_HGVS_standardized_form": "p.Lys670Asn",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 1,
+    "var_index": 1
+  },
+  {
+    "genesymbol": "APP",
+    "transcription_id": "",
+    "input_description": "M671L",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "",
+    "Proteinvariant_HGVS_standardized_form": "p.Met671Leu",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 1,
+    "var_index": 2
+  },
+  {
+    "genesymbol": "APP",
+    "transcription_id": "",
+    "input_description": "E693Q",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "",
+    "Proteinvariant_HGVS_standardized_form": "p.Glu693Gln",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 1,
+    "var_index": 3
+  },
+  {
+    "genesymbol": "APP",
+    "transcription_id": "",
+    "input_description": "D694N",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "",
+    "Proteinvariant_HGVS_standardized_form": "p.Asp694Asn",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 1,
+    "var_index": 4
+  },
+  {
+    "genesymbol": "PSEN1",
+    "transcription_id": "",
+    "input_description": "E280A",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "",
+    "Proteinvariant_HGVS_standardized_form": "p.Glu280Ala",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 2,
+    "var_index": 5
+  },
+  {
+    "genesymbol": "PSEN1",
+    "transcription_id": "",
+    "input_description": "M146L",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "",
+    "Proteinvariant_HGVS_standardized_form": "p.Met146Leu",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 2,
+    "var_index": 6
+  },
+  {
+    "genesymbol": "PSEN1",
+    "transcription_id": "",
+    "input_description": "ΔE9",
+    "VarLingua_standardized_form": "PSEN1|exon|9|UNK|del_UNK",
+    "type": "VarLingua",
+    "index": 2,
+    "var_index": 7
+  },
+  {
+    "genesymbol": "PSEN1",
+    "transcription_id": "",
+    "input_description": "D333G",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "",
+    "Proteinvariant_HGVS_standardized_form": "p.Asp333Gly",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 2,
+    "var_index": 8
+  }
+]

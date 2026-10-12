@@ -10,6 +10,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import queue
 import subprocess
+import re
 
 
 # ----------------------------- Core classes (unchanged) --------------------------------
@@ -26,11 +27,13 @@ class DeepSeekReasoner:
     def ask_with_reasoning(self,
                            prompt: str,
                            system_prompt: Optional[str] = None,
-                           model: str = "deepseek-reasoner",
+                           model: str = "deepseek-v4-flash",
                            temperature: float = 0.01,
                            max_tokens: int = 10000,
                            stream: bool = True,
-                           silent: bool = True) -> dict:
+                           silent: bool = True,
+                           thinking: bool = True,
+                           reasoning_effort: Optional[str] = None) -> dict:
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -41,23 +44,28 @@ class DeepSeekReasoner:
 
         try:
             if stream:
-                return self._stream_reasoning(messages, model, temperature, max_tokens, input_tokens, silent)
+                return self._stream_reasoning(messages, model, temperature, max_tokens, input_tokens, silent, thinking, reasoning_effort)
             else:
-                return self._non_stream_reasoning(messages, model, temperature, max_tokens, input_tokens)
+                return self._non_stream_reasoning(messages, model, temperature, max_tokens, input_tokens, thinking, reasoning_effort)
         except Exception as e:
             return {"error": str(e), "reasoning": "", "answer": "",
                     "input_tokens": input_tokens, "output_tokens": 0,
                     "reasoning_tokens": 0, "answer_tokens": 0}
 
-    def _stream_reasoning(self, messages, model, temperature, max_tokens, input_tokens, silent):
+    def _stream_reasoning(self, messages, model, temperature, max_tokens, input_tokens, silent, thinking, reasoning_effort):
+        request = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if thinking:
+            request["extra_body"] = {"thinking": {"type": "enabled"}}
+        if reasoning_effort:
+            request["reasoning_effort"] = reasoning_effort
         response = self.client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            reasoning_effort="high",
-            extra_body={"thinking": {"type": "enabled"}},
-            stream=True
+            **request
         )
         reasoning_content = ""
         final_answer = ""
@@ -90,15 +98,20 @@ class DeepSeekReasoner:
             "total_tokens": input_tokens + output_tokens
         }
 
-    def _non_stream_reasoning(self, messages, model, temperature, max_tokens, input_tokens):
+    def _non_stream_reasoning(self, messages, model, temperature, max_tokens, input_tokens, thinking, reasoning_effort):
+        request = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if thinking:
+            request["extra_body"] = {"thinking": {"type": "enabled"}}
+        if reasoning_effort:
+            request["reasoning_effort"] = reasoning_effort
         response = self.client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            reasoning_effort="high",
-            extra_body={"thinking": {"type": "enabled"}},
-            stream=False
+            **request
         )
         reasoning_content = ""
         final_answer = ""
@@ -177,23 +190,73 @@ class ProgressDisplay:
             f"\rProgress: [██████████████████████████████] 100.0% | ✅ Done: {completed}/{total} | ❌ Failed: {failed} | 🎉 Total time: {elapsed:.1f}s                                \n")
         sys.stdout.flush()
 
+
+def find_abstract_span(text: str, variant: dict):
+    """Return a zero-based, half-open mention span, or ``(None, None)``."""
+    if not isinstance(text, str) or not isinstance(variant, dict):
+        return None, None
+    candidates = []
+    for field in (
+        "input_description", "Proteinvariant_HGVS_standardized_form",
+        "cDNA_HGVS_standardized_form", "gDNA_standardized_form",
+        "mDNA_HGVS_standardized_form",
+    ):
+        value = variant.get(field)
+        if isinstance(value, str) and value.strip() and value.strip() not in candidates:
+            candidates.append(value.strip())
+    # LLM descriptions may include a shared list label (for example
+    # ``promoter -286 G-->A``) that occurs only once before a comma-separated
+    # list in the source abstract.  Also search its self-contained nucleotide
+    # token so that the source mention can still be located precisely.
+    for candidate in list(candidates):
+        for fragment in re.findall(
+            r"(?<![A-Za-z0-9])(?:[+-]?\d+\s*[ACGT]\s*(?:--?>|>|/)\s*[ACGT])",
+            candidate,
+            flags=re.IGNORECASE,
+        ):
+            if fragment not in candidates:
+                candidates.append(fragment)
+    candidates.sort(key=len, reverse=True)
+    for candidate in candidates:
+        pattern = re.sub(r"\\s+", r"\\s+", re.escape(candidate))
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return match.start(), match.end()
+
+    def compact(value):
+        return [(char.lower(), pos) for pos, char in enumerate(value) if char.isalnum()]
+
+    compact_text = compact(text)
+    compact_text_string = "".join(char for char, _ in compact_text)
+    for candidate in candidates:
+        compact_candidate = "".join(char for char, _ in compact(candidate))
+        if not compact_candidate:
+            continue
+        match = re.search(re.escape(compact_candidate), compact_text_string)
+        if match:
+            return compact_text[match.start()][1], compact_text[match.end() - 1][1] + 1
+    return None, None
+
 def save_results_to_json(results, output_path):
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, 'w', encoding='utf-8') as f:
         json.dump(results, f, ensure_ascii=False, indent=2, default=str)
     return output_path
 
-def calculate_cost(input_tokens: int, output_tokens: int, model: str = "deepseek-reasoner") -> float:
+def calculate_cost(input_tokens: int, output_tokens: int, model: str = "deepseek-v4-flash") -> float:
     pricing = {
         "deepseek-reasoner": {"input": 0.14, "output": 0.28},
-        "deepseek-chat": {"input": 0.14, "output": 0.28}
+        "deepseek-chat": {"input": 0.14, "output": 0.28},
+        "deepseek-v4-flash": {"input": 0.0, "output": 0.0},
     }
-    model_key = model if model in pricing else "deepseek-reasoner"
+    # Pricing for third-party/preview aliases can differ by account; report
+    # zero rather than silently applying an unrelated legacy price.
+    model_key = model if model in pricing else "deepseek-v4-flash"
     input_cost = (input_tokens / 1_000_000) * pricing[model_key]["input"]
     output_cost = (output_tokens / 1_000_000) * pricing[model_key]["output"]
     return round(input_cost + output_cost, 6)
 
-def process_single_item(item_info, reasoner, prompt_rule, model, progress_display):
+def process_single_item(item_info, reasoner, prompt_rule, model, progress_display, request_options=None):
     """
     Process a single item and return:
     - index (int)
@@ -201,11 +264,14 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
     - token usage and cost fields (for statistics)
     - error (if any)
     """
-    idx, text = item_info
+    idx, text, item_order = item_info
     try:
         prompt = prompt_rule + text
         start_time = time.time()
-        result = reasoner.ask_with_reasoning(prompt=prompt, model=model, stream=True, silent=True)
+        result = reasoner.ask_with_reasoning(
+            prompt=prompt, model=model, stream=True, silent=True,
+            **(request_options or {}),
+        )
         elapsed = time.time() - start_time
 
         # Extract standardized_variants from answer
@@ -220,6 +286,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
                     for v in variants:
                         flat_variant = v.copy()
                         flat_variant["index"] = idx
+                        flat_variant["abstract_start"], flat_variant["abstract_end"] = find_abstract_span(text, flat_variant)
                         variant_list.append(flat_variant)
                 else:
                     variant_list = []
@@ -231,6 +298,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
         # Return structure for statistics (still needed for progress)
         current_result = {
             "index": idx,
+            "_batch_order": item_order,
             "variants": variant_list,      # flattened list of variant objects
             "error": None,
             "processing_time_seconds": round(elapsed, 6),
@@ -248,6 +316,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
     except Exception as e:
         error_result = {
             "index": idx,
+            "_batch_order": item_order,
             "variants": [],
             "error": str(e),
             "timestamp": datetime.now().isoformat(),
@@ -259,7 +328,8 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
 
 
 def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: str,
-                  model: str, max_workers: int = 24, save_interval: int = 1000):
+                  model: str, max_workers: int = 24, save_interval: int = 1000,
+                  request_options: Optional[dict] = None):
     """
     Batch process a JSON file (format: [{"index": ..., "text": ...}]).
     Saves checkpoints (full details) and a final flattened JSON array where each object
@@ -274,7 +344,7 @@ def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: 
         items = []
         for item in data:
             if "index" in item and "text" in item:
-                items.append((item["index"], item["text"]))
+                items.append((item["index"], item["text"], len(items)))
             else:
                 print(f"⚠️ Skipping invalid item: missing 'index' or 'text' field -> {item}")
         if not items:
@@ -309,7 +379,7 @@ def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: 
             time.sleep(0.5)
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_item = {executor.submit(process_single_item, item, reasoner, prompt_rule, model, progress): item for item in items}
+        future_to_item = {executor.submit(process_single_item, item, reasoner, prompt_rule, model, progress, request_options): item for item in items}
         running_thread = threading.Thread(target=update_running_tasks, args=(future_to_item,), daemon=True)
         running_thread.start()
 
@@ -325,8 +395,8 @@ def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: 
                     total_reasoning_tokens += result.get("reasoning_tokens", 0)
                     total_answer_tokens += result.get("answer_tokens", 0)
                     total_cost += result.get("estimated_cost_usd", 0)
-                    # Extend the flat array with variants from this item
-                    all_flattened_variants.extend(result.get("variants", []))
+                    # Flatten after all futures complete so input/JSON order,
+                    # rather than completion timing, controls var_index.
 
                 # Incremental save (full per‑item details, useful for debugging)
                 if len(all_results) - last_save_count >= save_interval:
@@ -339,6 +409,7 @@ def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: 
                 item = future_to_item[future]
                 error_result = {
                     "index": item[0],
+                    "_batch_order": item[2],
                     "variants": [],
                     "error": str(e),
                     "timestamp": datetime.now().isoformat(),
@@ -350,7 +421,22 @@ def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: 
 
     progress.finish()
 
-    # Save final flattened JSON array
+    all_results.sort(key=lambda result: result.get("_batch_order", 0))
+    all_flattened_variants = [
+        variant
+        for result in all_results
+        if not result.get("error")
+        for variant in result.get("variants", [])
+    ]
+
+    # Assign a unique identity to every flattened LLM variant.  ``index`` is
+    # the source-text/item index and is intentionally not unique when one
+    # abstract contains multiple variants; ``var_index`` is the stable key
+    # shared by A.json, B.csv and the merged C.json.
+    for var_index, variant in enumerate(all_flattened_variants, start=1):
+        variant["var_index"] = var_index
+
+    # Save final flattened JSON array (A.json)
     time_stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     final_path = f"./output/batch_results_{time_stamp}.json"
     save_results_to_json(all_flattened_variants, final_path)
@@ -381,16 +467,16 @@ def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: 
     tool_dir = os.path.abspath(os.path.join(script_dir, '..', 'src'))
     model_name = os.path.basename(script_dir)
 
-    # Build command: python run_varsem_tool.py --file_path "../<json_filename>" --csv_name <csv_filename>
+    # Build command: python run_VarResolver_tool.py --file_path "../<json_filename>" --csv_name <csv_filename>
     csv_filename = f"./output/batch_results_{time_stamp}.csv"
     cmd = [
-        'python', 'batch_run_varsem_tool.py',
+        'python', 'batch_run_VarResolver_tool.py',
         '--input_file', os.path.join('..', model_name, final_path),
         '--output_file', os.path.join('..', model_name, csv_filename),
         '--max_workers', str(max_workers)
     ]
 
-    print(f"\n🚀 Running VARSEM standardization tool...")
+    print(f"\n🚀 Running VarResolver standardization tool...")
     print(f"Command: {' '.join(cmd)}")
     print(f"Working directory: {tool_dir}")
 
@@ -415,7 +501,7 @@ def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: 
 
 # ----------------------------- Single processing function --------------------------------
 def single_process(reasoner: DeepSeekReasoner, prompt_rule: str, model: str):
-    """Real-time single processing with JSON validation and optional VARSEM standardization"""
+    """Real-time single processing with JSON validation and optional VarResolver standardization"""
     print("\n📝 Entering single processing mode (type 'exit' or 'quit' to return to menu)")
     while True:
         print("\n" + "-" * 40)
@@ -480,19 +566,19 @@ def single_process(reasoner: DeepSeekReasoner, prompt_rule: str, model: str):
                         json.dump(variants, f, ensure_ascii=False, indent=2)
                     print(f"✅ Saved {len(variants)} variant(s) to: {json_filename}")
 
-                    # --- Call VARSEM tool ---
+                    # --- Call VarResolver tool ---
                     script_dir = os.path.dirname(os.path.abspath(__file__))
                     tool_dir = os.path.abspath(os.path.join(script_dir, '..', 'src'))
                     model_name = os.path.basename(script_dir)
 
-                    # Build command: python run_varsem_tool.py --file_path "../<json_filename>" --csv_name <csv_filename>
+                    # Build command: python run_VarResolver_tool.py --file_path "../<json_filename>" --csv_name <csv_filename>
                     cmd = [
-                        'python', 'run_varsem_tool.py',
+                        'python', 'run_VarResolver_tool.py',
                         '--file_path', os.path.join('..', model_name, json_filename),
                         '--csv_name', os.path.join('..', model_name, csv_filename)
                     ]
 
-                    print(f"\n🚀 Running VARSEM standardization tool...")
+                    print(f"\n🚀 Running VarResolver standardization tool...")
                     print(f"Command: {' '.join(cmd)}")
                     print(f"Working directory: {tool_dir}")
 
@@ -553,7 +639,7 @@ def main():
     # Get API key
     api_key = get_api_key()
     base_url = "https://api.deepseek.com"
-    model = "deepseek-reasoner"  # can be changed to deepseek-chat
+    model = "deepseek-v4-flash"
     save_interval = 1000
 
     # Prompt rule (modify as needed)
@@ -561,7 +647,7 @@ def main():
 
 - `region` options: codon, intron, exon, 5_prime, 3_prime, UNK
 - `index`: If region is codon/intron/exon, fill specific number (multi-digit connected by underscores, e.g., 300_301); if 5_prime or 3_prime, fill "UNK" (or UNK per context)
-- `relative_index`: Position relative to that region (e.g., 5th site in exon5 write as 5; upstream 4bp write as -4; 2nd base of codon write as 2; final site of exon4 write as -1; 20-22th deletion write as 20_22; first site of exon4 if unknown write UNK)
+- `relative_index`: Position relative to that region (e.g., 5th site in exon5 write as 5; upstream 4bp write as -4; 2nd base of codon write as 2; final site of exon4 write as -1; 20-22th deletion write as 20_22; first site of exon4 is +1; if unknown write UNK)
 - 'variant':
   - Single nucleotide: snv_A>G
   - Complete codon substitution: snv_CGA>TGA (if available, rather than snv_T>G)
@@ -569,7 +655,7 @@ def main():
   - deletion: del_ATG / del_UNK
   - insertion: ins_AT / ins_UNK
   - delins: delins_GG>AA
-  - tandem repeat(Prioritize using HGVS for this type as RULE: Tandem Repeats; just convert to VarLingua only when absolutely necessary.): TR_CAG3>4 (Applies when the number of repeats of a sequence unit is ≥2 and changes; 'CAG' is the repeated unit, '3>4' indicates the repeat count changes from 3 to 4.) --> Usually, apply tandem repeats when the original text contains keywords like "repeat".
+  - tandem repeat(Prioritize using HGVS for this type as RULE: Tandem Repeats; just convert to VarLingua only when absolutely necessary.): TR_CAG3>4 (Applies when the number of repeats of a sequence unit is ≥ 2 and changes; 'CAG' is the repeated unit, '3>4' indicates the repeat count changes from 3 to 4.) --> Usually, apply tandem repeats when the original text contains keywords like "repeat".
   - Use UNK for undeterminable sequences.
 
 pos_law:

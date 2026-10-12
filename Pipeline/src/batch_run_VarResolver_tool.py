@@ -7,14 +7,30 @@ import re
 from run_function_new import normalize_variant_final as _normalize_variant_final_raw
 
 
-# Cache for normalize_variant_final: keyed by (gene_symbol, cDNA_input)
-# This avoids redundant calls when multiple transcripts resolve to the same HGVS
+# Cache for normalize_variant_final.  The protein-only path has
+# ``cDNA_input=None`` for every protein variant, so a key containing only
+# (gene, cDNA_input) incorrectly reuses the first protein result for all later
+# variants of that gene (e.g. APP p.Gly37Asp -> p.Val642Phe).  Include every
+# normalization input in the key.
 _NVF_CACHE: dict = {}
 
 
+def _cache_value(value):
+    """Return a stable, hashable representation for a cache-key value."""
+    try:
+        hash(value)
+        return value
+    except TypeError:
+        return repr(value)
+
+
 def normalize_variant_final(genesymbol=None, cDNA_input=None, **kwargs):
-    """Wrapper with result caching: identical (gene_symbol, cDNA_input) reuses prior result."""
-    key = (genesymbol, cDNA_input)
+    """Cache only calls with identical complete normalization inputs."""
+    key = (
+        _cache_value(genesymbol),
+        _cache_value(cDNA_input),
+        tuple(sorted((name, _cache_value(value)) for name, value in kwargs.items())),
+    )
     if key in _NVF_CACHE:
         cached = _NVF_CACHE[key]
         return cached.copy() if cached is not None else None
@@ -25,18 +41,21 @@ def normalize_variant_final(genesymbol=None, cDNA_input=None, **kwargs):
 
 
 import pandas as pd
-import argparse
+import threading
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from tqdm import tqdm  # Requires: pip install tqdm
 import os
-from datetime import datetime
+import time
+import argparse
 from iscn_parser import parse_iscn_to_df
 
 def add_sign_to_location(v_nlp_loc, sign):
     """
     Add a sign (+ or -) before the coordinate number in V_NLP_Loc format
 
-    Parameters:
-        v_nlp_loc: string in format like "HBB|intron|2|844|snv_C>A"
-        sign: sign to add, should be '+' or '-'
+    Args:
+        v_nlp_loc: String in format like "HBB|intron|2|844|snv_C>A"
+        sign: The sign to add, should be '+' or '-'
 
     Returns:
         Modified string, e.g. "HBB|intron|2|+844|snv_C>A"
@@ -49,11 +68,10 @@ def add_sign_to_location(v_nlp_loc, sign):
     parts[3] = f"{sign}{parts[3]}"
     return '|'.join(parts)
 
-
 def get_transcript_to_exons(df):
     """
     Build a dictionary from DataFrame: transcript_id -> list of [start, end] exon ranges
-    Assumes df contains 'TranscriptID' and 'exon_ranges' columns
+    Assume df contains 'TranscriptID' and 'exon_ranges' columns
     """
     from collections import defaultdict
 
@@ -82,19 +100,20 @@ def point_in_transcript_exons(point, exons):
     """Check if a point is in the given sorted list of exon ranges"""
     for start, end in exons:
         if point < start:
-            # Since ranges are sorted, if point < current start, later starts are larger, return False
+            # Since intervals are sorted, if point < current start, subsequent starts are larger, return False
             return False
         if start <= point <= end:
             return True
     return False
 
+
 def find_letter_del(gga: str, ga: str) -> str:
     """
     Analyze the letter difference between GGA and GA, return the differing letter
 
-    Parameters:
-        gga: longer string (e.g. "GGA")
-        ga: shorter string (e.g. "GA")
+    Args:
+        gga: The longer string (e.g. "GGA")
+        ga: The shorter string (e.g. "GA")
 
     Returns:
         The differing letter
@@ -112,7 +131,7 @@ def find_letter_del(gga: str, ga: str) -> str:
     if len(diff_set) == 1:
         return diff_set.pop()
 
-    # Method 2: If set method doesn't work (due to duplicate letters), compare character by character
+    # Method 2: If set method not applicable (due to duplicate letters), compare character by character
     gga_count = {}
     ga_count = {}
 
@@ -123,12 +142,12 @@ def find_letter_del(gga: str, ga: str) -> str:
     for char in ga_list:
         ga_count[char] = ga_count.get(char, 0) + 1
 
-    # Find the letter with different occurrence count
+    # Find letters with different occurrence counts
     for char, count in gga_count.items():
         if ga_count.get(char, 0) < count:
             return char
 
-    # Method 3: If none of the above work, compare by position
+    # Method 3: If above methods fail, compare by position
     for i in range(len(gga)):
         if i >= len(ga) or gga[i] != ga[i]:
             return gga[i]
@@ -246,7 +265,7 @@ def reverse_complement(seq):
     """
     Calculate the reverse complement of a DNA sequence
 
-    Parameters:
+    Args:
         seq: DNA sequence string
 
     Returns:
@@ -256,13 +275,13 @@ def reverse_complement(seq):
     complement_map = {
         'A': 'T', 'T': 'A', 'G': 'C', 'C': 'G',
         'a': 't', 't': 'a', 'g': 'c', 'c': 'g',
-        'N': 'N', 'n': 'n'  # For unknown base N, keep unchanged
+        'N': 'N', 'n': 'n'  # Keep unknown base N unchanged
     }
 
     # Create reverse complement sequence
     rev_comp = []
     for base in reversed(seq):
-        # If base is in mapping table, use complement; otherwise use original base
+        # If base in mapping table, use complement; otherwise use original base
         rev_comp.append(complement_map.get(base, base))
 
     return ''.join(rev_comp)
@@ -272,18 +291,18 @@ def find_unique_difference(seq1, seq2, expected_diff=1):
     """
     Find the unique differing position between two sequences
 
-    Parameters:
-        seq1: first sequence
-        seq2: second sequence
-        expected_diff: expected number of differing positions, default 1
+    Args:
+        seq1: First sequence
+        seq2: Second sequence
+        expected_diff: Expected number of differing positions, default 1
 
     Returns:
-        If a unique difference is found, returns tuple (position, ref, allele)
-        If sequences are identical, returns (-1, None, None)
-        If multiple differences exist, returns (-2, None, None)
-        If sequence lengths differ, returns (-3, None, None)
+        If a unique differing position is found, return tuple (position, ref, allele)
+        If sequences are identical, return (-1, None, None)
+        If there are multiple differing positions, return (-2, None, None)
+        If sequences have different lengths, return (-3, None, None)
     """
-    # Check if sequence lengths are the same
+    # Check if sequence lengths are equal
     if len(seq1) != len(seq2):
         return -3, None, None
 
@@ -293,12 +312,12 @@ def find_unique_difference(seq1, seq2, expected_diff=1):
         if char1 != char2:
             diff_positions.append((i, char1, char2))
 
-    # Return appropriate value based on different cases
+    # Return corresponding value based on different cases
     if len(diff_positions) == 0:
         return -1, None, None  # Sequences are identical
     elif len(diff_positions) == expected_diff:
         position, ref, allele = diff_positions[0]
-        return position, ref, allele  # Return index and bases of the first differing position
+        return position, ref, allele  # Return index of first differing position and the bases
     else:
         return -2, None, None  # Multiple differing positions
 
@@ -309,7 +328,7 @@ def calc_cdna_offset(raw: str, seq_len: int) -> str:
     seq_len = len(short_seq)
 
     Rules:
-    1) If raw is in x1±x2 format (e.g. 5+5, -3+5, 5-4)
+    1) If raw is in x1±x2 form (e.g. 5+5, -3+5, 5-4)
        - new_x2 = x2 + seq_len
        - Return f"{x1}+{new_x2}" or f"{x1}-{new_x2}"
 
@@ -329,28 +348,28 @@ def calc_cdna_offset(raw: str, seq_len: int) -> str:
         sign = m.group(2)
         x2 = int(m.group(3))
 
-        # x2 becomes positive or negative based on sign
+        # x2 becomes positive/negative based on sign
         if sign == "-":
             x2 = -x2
 
         # Calculate new x2
         new_x2 = x2 + seq_len
 
-        # Construct return string
+        # Construct back to string
         if new_x2 >= 0:
             return f"{x1}+{new_x2}"
         else:
-            return f"{x1}{new_x2}"  # new_x2 carries its own negative sign
+            return f"{x1}{new_x2}"  # new_x2 has its own sign
 
     # -------------------------
-    # Case B: Single number only
+    # Case B: Only one number
     # -------------------------
     m2 = re.fullmatch(r"[+-]?\d+", raw)
     if m2:
         x1 = int(raw)
         return str(x1 + seq_len)
 
-    raise ValueError(f"Unparseable format: {raw}")
+    raise ValueError(f"Cannot parse format: {raw}")
 
 def find_interval(value, intervals):
     for idx, (start, end) in enumerate(intervals):
@@ -371,97 +390,13 @@ def c_to_pos(cds_ranges, CDS_ranges, c_star):
     else:
         return None
 
+def run_normalize_plus(results_list , data):
+    gene_symbol = data.get("genesymbol")
 
+    if data.get("type") == "VarLingua":
 
-parser = argparse.ArgumentParser()
-parser.add_argument('--file_path', required=True)
-parser.add_argument('--csv_name', required=True, help='Base path for output JSON file (standardization will be merged into JSON)')
-args = parser.parse_args()
-csv_name = args.csv_name
-# If not an absolute path, build full path based on script directory
-if not os.path.isabs(args.file_path):
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    file_for_nor = os.path.join(script_dir, args.file_path)
-else:
-    file_for_nor = args.file_path
-# file_for_nor = "../standardized_variants_20260421_130209_676.json"
-# csv_name = "../standardized_variants_20260421_130209_676.csv"
-try:
-    with open(file_for_nor, "r", encoding="utf-8") as f:
-        input_data = json.load(f)
-
-    # Ensure input is a list, otherwise try to extract list or set empty
-    if isinstance(input_data, list):
-        variants = input_data
-    elif isinstance(input_data, dict) and "variants" in input_data:
-        variants = input_data["variants"]
-    else:
-        #print("Warning: JSON data format is not an expected list or dict with 'variants' key, using empty list")
-        pass
-        variants = []
-
-    parsed_data = []
-    for variant in variants:
-        # Keep all fields from original JSON directly, no filtering or renaming
-        if variant:  # Ensure variant is not empty
-            parsed_data.append(variant)
-            # Optional: print processing info
-            gene_symbol = variant.get("genesymbol", "")
-            #print(f"Processing variant: {gene_symbol}")
-            pass
-
-    data = parsed_data
-
-except FileNotFoundError:
-    print("Error: File not found")
-    data = []
-except json.JSONDecodeError:
-    print("Error: Invalid JSON file format")
-    data = []
-except Exception as e:
-    print(f"Unknown error occurred: {e}")
-    data = []
-
-
-# total = len(data)
-reader = FastaReader("./../hg38_database/chromosome/")
-
-target_values = [
-    # "intron_4_+5_SNV_G>C",#✔
-    # "intron_15_+2-+5_del_TAGG",#？？？
-    # "exon_4_all_del_all",
-    #"exon_9_X_SNV_CGA>TGA",##✔
-    # "c.-14T>C",##？？？
-    # "c.-119_-116delGTCA",
-    # "codon_399_X_SNV_A>T",###✔
-    # "codon_1309_X_del_AAAGA",
-    # "TR_46-60_all_TR_CGG_46>60",
-    #"exon_13_X_TR_GAC_5>4"
-    # "c.658_660delAAG",
-    "HBB|intron|2|844|snv_C>A"
-]
-
-# Filter data where VarLingua is in target_values
-# filtered_data = [
-#     variant for variant in data
-#     if str(variant["variant"]["VarLingua"]) in target_values
-# ]
-# data = ["KCNQ1|intron|6|-1|snv_G>C"]
-
-#print(data)
-pass
-
-results_per_obj = {}
-for i in range(len(data)):
-    #print(data[i])
-    pass
-    gene_symbol = data[i].get("genesymbol")
-
-    if data[i].get("type") == "VarLingua":
-
-        V_NLP_Loc = data[i].get("VarLingua_standardized_form")
-        #print(V_NLP_Loc)
-        pass
+        V_NLP_Loc = data.get("VarLingua_standardized_form")
+        print(V_NLP_Loc)
         if V_NLP_Loc != None:
             if V_NLP_Loc[:2] != "c." and V_NLP_Loc[:2] != "g." and V_NLP_Loc[:2] != "p." and V_NLP_Loc[:2] != "g." and V_NLP_Loc[:2] != "m.":
                 V_NLP_Loc_slot = V_NLP_Loc.split("|")
@@ -495,8 +430,7 @@ for i in range(len(data)):
 
                 type = V_NLP_Loc_slot[4].split("_")[0]
                 change = V_NLP_Loc_slot[4].split("_")[1]
-                #print(anchor, id, subpos, type, change)
-                pass
+                print(anchor, id, subpos, type, change)
                 cdna_description_list = []
                 if (
                         anchor == "intron" or anchor == "exon") and "UNK" not in id and "UNK" not in subpos and "_" not in subpos and "UNK" not in \
@@ -557,7 +491,6 @@ for i in range(len(data)):
                                                                             chr_position)
                                                         if cdna_pos != None and cdna_pos != []:
                                                             #print("~~~~~~", cdna_pos)
-                                                            pass
                                                             cdna_pos = cdna_pos[0][2]
                                                             cdna_description = "%s%s>%s"%(cdna_pos, ref_base, allel_base)
                                                             # result = subprocess.run(
@@ -619,10 +552,9 @@ for i in range(len(data)):
                                                                     filtered = results  # Keep all in other cases
 
                                                                 if not filtered.empty:
-                                                                    results_per_obj.setdefault(i, []).append(filtered)  # Append filtered DataFrame to list
+                                                                    results_list.append(filtered)  # Append filtered DataFrame to list
 
                                                             #print(results)
-                                                            pass
                                                             continue
                                                 else:
                                                         continue
@@ -649,9 +581,8 @@ for i in range(len(data)):
 
                                                     # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                     results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                    results_per_obj.setdefault(i, []).append(results)
+                                                    results_list.append(results)
                                                 #print(results)
-                                                pass
                                                 continue
                                             elif len(ref_base) == 1:
                                                 p_pos_start = 3 * int(id) - 2
@@ -667,14 +598,13 @@ for i in range(len(data)):
                                                         print(f"Error calling normalize_variant_final: {e}")
                                                         continue
                                                     #print(results)
-                                                    pass
                                                     if results is not None:
                                                         # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
                                                         results.insert(0, 'Gene Symbol', gene_symbol)
 
                                                         # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                         results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                        results_per_obj.setdefault(i, []).append(results)
+                                                        results_list.append(results)
                                                     continue
                                             else:
                                                 continue
@@ -702,8 +632,7 @@ for i in range(len(data)):
                                                         seq_end = gff_with_cdna_range["exon_ranges"][j][int(int(id) - 1)][0] -1
                                             ###
                                                 first_sign_number = subpos_index
-                                                #print(first_sign_number, subpos)
-                                                pass
+                                                print(first_sign_number, subpos)
                                                 if gff_with_cdna_range["strand"][j] == "+":
                                                     if sign[z] == "-":
                                                         pos = seq_end - int(first_sign_number) + 1
@@ -714,18 +643,15 @@ for i in range(len(data)):
                                                         pos = seq_star + int(first_sign_number) - 1
                                                     else:
                                                         pos = seq_end - int(first_sign_number) + 1
-                                                        #print("pos",pos)
-                                                        pass
+                                                        print("pos",pos)
 
                                                 chr_position = "%s:%s" % (chrom, pos)
-                                                #print("chr:pos", chr_position)
-                                                pass
+                                                print("chr:pos", chr_position)
                                                 cdna_pos = seq_to_c(gff_with_cdna_range.iloc[j, :], gene_symbol, chr_position)
                                                 if cdna_pos!= None:
                                                     cdna_pos = cdna_pos[0][2]
                                                     cdna_description = "%s%s>%s" % (cdna_pos, ref, allele)
-                                                    #print("XXXXX", cdna_description_list, gff_with_cdna_range["TranscriptID"][j], cdna_description)
-                                                    pass
+                                                    print("XXXXX", cdna_description_list, gff_with_cdna_range["TranscriptID"][j], cdna_description)
                                                     if cdna_description_list == []:
                                                         cdna_description_list.append(cdna_description)
                                                     else:
@@ -742,7 +668,6 @@ for i in range(len(data)):
                                                         print(f"Error calling normalize_variant_final: {e}")
                                                         continue
                                                     #print(results)
-                                                    pass
                                                     if results is not None and not results.empty:
                                                         # Check if each row is within exons (based on its transcript_id)
                                                         results.insert(0, 'Gene Symbol', gene_symbol)
@@ -775,7 +700,7 @@ for i in range(len(data)):
                                                             filtered = results  # Keep all in other cases
 
                                                         if not filtered.empty:
-                                                            results_per_obj.setdefault(i, []).append(filtered)  # Append filtered DataFrame to list
+                                                            results_list.append(filtered)  # Append filtered DataFrame to list
                                                     continue
                                             else:
                                                 continue
@@ -797,14 +722,13 @@ for i in range(len(data)):
                                                     print(f"Error calling normalize_variant_final: {e}")
                                                     continue
                                                 #print(results)
-                                                pass
                                                 if results is not None:
                                                     # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
                                                     results.insert(0, 'Gene Symbol', gene_symbol)
 
                                                     # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                     results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                    results_per_obj.setdefault(i, []).append(results)
+                                                    results_list.append(results)
                                                 continue
                                             elif len(ref_base) == 1:
                                                 p_pos_start = 3 * int(id) - 2
@@ -819,14 +743,13 @@ for i in range(len(data)):
                                                     print(f"Error calling normalize_variant_final: {e}")
                                                     continue
                                                 #print(results)
-                                                pass
                                                 if results is not None:
                                                     # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
                                                     results.insert(0, 'Gene Symbol', gene_symbol)
 
                                                     # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                     results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                    results_per_obj.setdefault(i, []).append(results)
+                                                    results_list.append(results)
                                                 continue
                                             else:
                                                 continue
@@ -842,7 +765,7 @@ for i in range(len(data)):
                         if clean_id(id):
                             if change != "all" and not change.isdigit():
                                 if 'X' in change or 'Y' in change or "to" in change:
-                                    pass
+                                    print("not precise with X or Y elements")
                                 else:
                                     ref = change
                                     gff_inform = get_gff(gene_symbol)
@@ -905,7 +828,6 @@ for i in range(len(data)):
                                                                 print(f"Error calling normalize_variant_final: {e}")
                                                                 continue
                                                             #print(results)
-                                                            pass
                                                             if results is not None and not results.empty:
                                                                 # Check if each row is within exons (based on its transcript_id)
                                                                 results.insert(0, 'Gene Symbol', gene_symbol)
@@ -939,11 +861,10 @@ for i in range(len(data)):
                                                                     filtered = results  # Keep all in other cases
 
                                                                 if not filtered.empty:
-                                                                    results_per_obj.setdefault(i, []).append(filtered)  # Append filtered DataFrame to list
+                                                                    results_list.append(filtered)  # Append filtered DataFrame to list
                                                             continue
                                         elif anchor == "codon":
-                                            #print("XXXX")
-                                            pass
+                                            print("XXXX")
                                             if ">" in change:
                                                 ref_co = change.split(">")[0]
                                                 allele_co = change.split(">")[1]
@@ -977,7 +898,6 @@ for i in range(len(data)):
                                                             print(f"Error calling normalize_variant_final: {e}")
                                                             continue
                                                         #print(results)
-                                                        pass
                                                         ### Based on result, only keep where deletion position matches ref
                                                         if results is not None:
                                                             # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
@@ -985,7 +905,7 @@ for i in range(len(data)):
 
                                                             # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                             results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                            results_per_obj.setdefault(i, []).append(results)
+                                                            results_list.append(results)
                                                         continue
                                                 elif len(ref)==2:
                                                     p_pos_start = 3 * int(id) - 2
@@ -1012,7 +932,6 @@ for i in range(len(data)):
                                                             print(f"Error calling normalize_variant_final: {e}")
                                                             continue
                                                         #print(results)
-                                                        pass
                                                         ### Based on result, only keep where deletion position matches ref
                                                         if results is not None:
                                                             # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
@@ -1020,7 +939,7 @@ for i in range(len(data)):
 
                                                             # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                             results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                            results_per_obj.setdefault(i, []).append(results)
+                                                            results_list.append(results)
                                                         continue
 
                                                 elif len(ref) == 3:
@@ -1042,7 +961,7 @@ for i in range(len(data)):
 
                                                         # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                         results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                        results_per_obj.setdefault(i, []).append(results)
+                                                        results_list.append(results)
                                                     continue
                                                 else:
                                                     continue
@@ -1067,7 +986,7 @@ for i in range(len(data)):
 
                                                         # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                         results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                        results_per_obj.setdefault(i, []).append(results)
+                                                        results_list.append(results)
                                                 else:
                                                     len_ref = len(ref)
                                                     start_inside = p_pos_start
@@ -1088,10 +1007,9 @@ for i in range(len(data)):
 
                                                             # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                             results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                            results_per_obj.setdefault(i, []).append(results)
+                                                            results_list.append(results)
                                                         start_inside = start_inside + 1
-                                                        #print("results,results,results,results,results,results", results.to_string())
-                                                        pass
+                                                        print("results,results,results,results,results,results", results.to_string())
 
 
 
@@ -1130,7 +1048,6 @@ for i in range(len(data)):
                                                     cdna_pos = seq_to_c(gff_with_cdna_range.iloc[j, :], gene_symbol,
                                                                         chr_position)
                                                     #print("cdna_pos", cdna_pos)
-                                                    pass
                                                     if cdna_pos != None and cdna_pos != []:
                                                         cdna_pos = cdna_pos[0][2]
                                                         if len(ref) > 1:
@@ -1141,8 +1058,7 @@ for i in range(len(data)):
                                                                 cdna_description = "c.%s_%sdel" % (cdna_pos.split(".")[1], offset)
                                                         else:
                                                             cdna_description = "%sdel" % (cdna_pos)
-                                                        #print("cdna_description_list", cdna_description_list)
-                                                        pass
+                                                        print("cdna_description_list", cdna_description_list)
                                                         if cdna_description_list == []:
                                                             cdna_description_list.append(cdna_description)
                                                         else:
@@ -1190,16 +1106,14 @@ for i in range(len(data)):
                                                                 filtered = results  # Keep all in other cases
 
                                                             if not filtered.empty:
-                                                                results_per_obj.setdefault(i, []).append(filtered)  # Append filtered DataFrame to list
+                                                                results_list.append(filtered)  # Append filtered DataFrame to list
                                                         #print(results)
-                                                        pass
                                                         continue
                                                 else:
                                                     continue
 
                                     elif anchor == "codon":
-                                        #print("XXXX")
-                                        pass
+                                        print("XXXX")
                                         if ">" in change:
                                             ref_co = change.split(">")[0]
                                             allele_co = change.split(">")[1]
@@ -1237,7 +1151,7 @@ for i in range(len(data)):
 
                                                     # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                     results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                    results_per_obj.setdefault(i, []).append(results)
+                                                    results_list.append(results)
                                                 # print(results)
                                                 ### Based on result, only keep where deletion position matches ref
                                                 continue
@@ -1270,14 +1184,13 @@ for i in range(len(data)):
 
                                                     # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                     results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                    results_per_obj.setdefault(i, []).append(results)
+                                                    results_list.append(results)
                                                 # print(results)
                                                 ### Based on result, only keep where deletion position matches ref
                                                 continue
 
                                             elif len(ref) == 3 or ref=="all":
-                                                #print(ref)
-                                                pass
+                                                print(ref)
                                                 p_pos_start = 3 * int(id) - 2
                                                 p_pos_end = 3 * int(id)
                                                 if ref != "all":
@@ -1297,7 +1210,7 @@ for i in range(len(data)):
 
                                                     # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                     results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                    results_per_obj.setdefault(i, []).append(results)
+                                                    results_list.append(results)
                                                 # print(results)
                                                 ### Based on result, only keep where deletion position matches ref
                                                 continue
@@ -1308,8 +1221,7 @@ for i in range(len(data)):
                         if clean_id(id):
                             if change != "all" and not change.isdigit():
                                 if 'X' in change or 'Y' in change or "to" in change:
-                                    #print("not precise with X or Y elements")
-                                    pass
+                                    print("not precise with X or Y elements")
                                 else:
                                     ref = change
                                     gff_inform = get_gff(gene_symbol)
@@ -1372,7 +1284,6 @@ for i in range(len(data)):
                                                                 print(f"Error calling normalize_variant_final: {e}")
                                                                 continue
                                                             #print(results)
-                                                            pass
                                                             if results is not None and not results.empty:
                                                                 # Check if each row is within exons (based on its transcript_id)
                                                                 results.insert(0, 'Gene Symbol', gene_symbol)
@@ -1406,11 +1317,10 @@ for i in range(len(data)):
                                                                     filtered = results  # Keep all in other cases
 
                                                                 if not filtered.empty:
-                                                                    results_per_obj.setdefault(i, []).append(filtered)  # Append filtered DataFrame to list
+                                                                    results_list.append(filtered)  # Append filtered DataFrame to list
                                                             continue
                                         elif anchor == "codon":
-                                            #print("XXXX")
-                                            pass
+                                            print("XXXX")
                                             if ">" in change:
                                                 ref_co = change.split(">")[0]
                                                 allele_co = change.split(">")[1]
@@ -1444,7 +1354,6 @@ for i in range(len(data)):
                                                             print(f"Error calling normalize_variant_final: {e}")
                                                             continue
                                                         #print(results)
-                                                        pass
                                                         ### Based on result, only keep where deletion position matches ref
                                                         if results is not None:
                                                             # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
@@ -1452,7 +1361,7 @@ for i in range(len(data)):
 
                                                             # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                             results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                            results_per_obj.setdefault(i, []).append(results)
+                                                            results_list.append(results)
                                                         continue
                                                 elif len(ref)==2:
                                                     p_pos_start = 3 * int(id) - 2
@@ -1479,7 +1388,6 @@ for i in range(len(data)):
                                                             print(f"Error calling normalize_variant_final: {e}")
                                                             continue
                                                         #print(results)
-                                                        pass
                                                         ### Based on result, only keep where deletion position matches ref
                                                         if results is not None:
                                                             # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
@@ -1487,7 +1395,7 @@ for i in range(len(data)):
 
                                                             # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                             results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                            results_per_obj.setdefault(i, []).append(results)
+                                                            results_list.append(results)
                                                         continue
 
                                                 elif len(ref) == 3:
@@ -1509,7 +1417,7 @@ for i in range(len(data)):
 
                                                         # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                         results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                        results_per_obj.setdefault(i, []).append(results)
+                                                        results_list.append(results)
                                                     continue
                                                 else:
                                                     continue
@@ -1534,7 +1442,7 @@ for i in range(len(data)):
 
                                                         # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                         results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                        results_per_obj.setdefault(i, []).append(results)
+                                                        results_list.append(results)
                                                 else:
                                                     len_ref = len(ref)
                                                     start_inside = p_pos_start
@@ -1555,10 +1463,9 @@ for i in range(len(data)):
 
                                                             # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                             results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                            results_per_obj.setdefault(i, []).append(results)
+                                                            results_list.append(results)
                                                         start_inside = start_inside + 1
-                                                        #print("results,results,results,results,results,results", results.to_string())
-                                                        pass
+                                                        print("results,results,results,results,results,results", results.to_string())
 
 
 
@@ -1597,7 +1504,6 @@ for i in range(len(data)):
                                                     cdna_pos = seq_to_c(gff_with_cdna_range.iloc[j, :], gene_symbol,
                                                                         chr_position)
                                                     #print("cdna_pos", cdna_pos)
-                                                    pass
                                                     if cdna_pos != None and cdna_pos != []:
                                                         cdna_pos = cdna_pos[0][2]
                                                         if len(ref) > 1:
@@ -1608,8 +1514,7 @@ for i in range(len(data)):
                                                                 cdna_description = "c.%s_%sdup" % (cdna_pos.split(".")[1], offset)
                                                         else:
                                                             cdna_description = "%sdup" % (cdna_pos)
-                                                        #print("cdna_description_list", cdna_description_list)
-                                                        pass
+                                                        print("cdna_description_list", cdna_description_list)
                                                         if cdna_description_list == []:
                                                             cdna_description_list.append(cdna_description)
                                                         else:
@@ -1657,16 +1562,14 @@ for i in range(len(data)):
                                                                 filtered = results  # Keep all in other cases
 
                                                             if not filtered.empty:
-                                                                results_per_obj.setdefault(i, []).append(filtered)  # Append filtered DataFrame to list
+                                                                results_list.append(filtered)  # Append filtered DataFrame to list
                                                         #print(results)
-                                                        pass
                                                         continue
                                                 else:
                                                     continue
 
                                     elif anchor == "codon":
-                                        #print("XXXX")
-                                        pass
+                                        print("XXXX")
                                         if ">" in change:
                                             ref_co = change.split(">")[0]
                                             allele_co = change.split(">")[1]
@@ -1704,7 +1607,7 @@ for i in range(len(data)):
 
                                                     # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                     results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                    results_per_obj.setdefault(i, []).append(results)
+                                                    results_list.append(results)
                                                 # print(results)
                                                 ### Based on result, only keep where deletion position matches ref
                                                 continue
@@ -1737,14 +1640,13 @@ for i in range(len(data)):
 
                                                     # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                     results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                    results_per_obj.setdefault(i, []).append(results)
+                                                    results_list.append(results)
                                                 # print(results)
                                                 ### Based on result, only keep where deletion position matches ref
                                                 continue
 
                                             elif len(ref) == 3 or ref=="all":
-                                                #print(ref)
-                                                pass
+                                                print(ref)
                                                 p_pos_start = 3 * int(id) - 2
                                                 p_pos_end = 3 * int(id)
                                                 if ref != "all":
@@ -1764,7 +1666,7 @@ for i in range(len(data)):
 
                                                     # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                     results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                    results_per_obj.setdefault(i, []).append(results)
+                                                    results_list.append(results)
                                                 # print(results)
                                                 ### Based on result, only keep where deletion position matches ref
                                                 continue
@@ -1779,8 +1681,7 @@ for i in range(len(data)):
                                     ref = change_list[0]
                                     allele = change_list[1]
                                     if 'X' in ref or 'Y' in ref or 'X' in allele or 'Y' in allele:
-                                        #print("not precise with X ot Y elements")
-                                        pass
+                                        print("not precise with X ot Y elements")
                                     else:
                                         gff_inform = get_gff(gene_symbol)
                                         gff_with_cdna_range = define_cdna_range(gff_inform)
@@ -1888,17 +1789,15 @@ for i in range(len(data)):
                                                                             filtered = results  # Keep all in other cases
 
                                                                         if not filtered.empty:
-                                                                            results_per_obj.setdefault(i, []).append(
+                                                                            results_list.append(
                                                                                 filtered)  # Append filtered DataFrame to list
                                                                     #print(results)
-                                                                    pass
                                                                     continue
                                                         else:
                                                             continue
 
                                             elif anchor == "codon":
-                                                #print("XXXX")
-                                                pass
+                                                print("XXXX")
                                                 if ">" in change:
                                                     ref_co = change.split(">")[0]
                                                     allele_co = change.split(">")[1]
@@ -1934,14 +1833,13 @@ for i in range(len(data)):
 
                                                                 # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                                 results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                                results_per_obj.setdefault(i, []).append(results)
+                                                                results_list.append(results)
                                                             # print(results)
                                                             ### Based on result, only keep where deletion position matches ref
                                                             continue
 
                                                     elif len(ref_co) == 3:
-                                                        #print(ref_co)
-                                                        pass
+                                                        print(ref_co)
                                                         p_pos_start = 3 * int(id) - 2
                                                         p_pos_end = 3 * int(id)
                                                         cdna_description = "c.%s_%sdelins%s" % (p_pos_start, p_pos_end, allele_co)
@@ -1958,7 +1856,7 @@ for i in range(len(data)):
 
                                                             # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                             results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                            results_per_obj.setdefault(i, []).append(results)
+                                                            results_list.append(results)
                                                         # print(results)
                                                         ### Based on result, only keep where deletion position matches ref
                                                         continue
@@ -1985,7 +1883,7 @@ for i in range(len(data)):
 
                                                             # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                             results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                            results_per_obj.setdefault(i, []).append(results)
+                                                            results_list.append(results)
                                                     else:
                                                         len_ref = len(ref)
                                                         start_inside = p_pos_start
@@ -2007,7 +1905,7 @@ for i in range(len(data)):
 
                                                                 # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                                 results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                                results_per_obj.setdefault(i, []).append(results)
+                                                                results_list.append(results)
                                                             start_inside = start_inside + 1
 
 
@@ -2107,9 +2005,8 @@ for i in range(len(data)):
                                                                     filtered = results  # Keep all in other cases
 
                                                                 if not filtered.empty:
-                                                                    results_per_obj.setdefault(i, []).append(filtered)  # Append filtered DataFrame to list
+                                                                    results_list.append(filtered)  # Append filtered DataFrame to list
                                                             #print(results)
-                                                            pass
                                                             continue
 
 
@@ -2123,8 +2020,7 @@ for i in range(len(data)):
                                 aim_p = V_NLP_Loc_slot[4].split("(")[0]
                             if aim_p != "all" and not aim_p.isdigit():
                                 if 'X' in aim_p or 'Y' in aim_p :
-                                    #print("not precise with aim_p ot aim_p elements")
-                                    pass
+                                    print("not precise with aim_p ot aim_p elements")
                                 else:
                                     gff_inform = get_gff(gene_symbol)
                                     gff_with_cdna_range = define_cdna_range(gff_inform)
@@ -2161,7 +2057,7 @@ for i in range(len(data)):
 
                                                         # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                         results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                        results_per_obj.setdefault(i, []).append(results)
+                                                        results_list.append(results)
                                                     #print(results)
                                                     continue
                                                         ### Based on result, only keep where deletion position matches ref
@@ -2214,9 +2110,8 @@ for i in range(len(data)):
 
                                                             # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                                                             results.insert(1, 'Variant Description', V_NLP_Loc)
-                                                            results_per_obj.setdefault(i, []).append(results)
+                                                            results_list.append(results)
                                                         #print(results)
-                                                        pass
                                                         continue
                                     else:## Has XY, or end is range-based
                                         gff_inform = get_gff(gene_symbol)
@@ -2231,8 +2126,7 @@ for i in range(len(data)):
                                                 seq = reader.get_sequence(chrom, start_mrna, end_mrna)
                                                 find_short_seq = find_tcg_repeats(seq, chrom, start_mrna, end_mrna,
                                                                                   tr_seq, min_repeats=2)  ### Limit repeat count
-                                                #print("Though we can not find out the precise location, we can find relevant position.", "\n", find_short_seq)
-                                                pass
+                                                print("Though we can not find out the precise location, we can find relevant position.", "\n", find_short_seq)
                                                 continue
                             elif anchor == "exon" or anchor == "intron":
                                 for j in range(len(gff_with_cdna_range)):
@@ -2311,23 +2205,40 @@ for i in range(len(data)):
                                                             filtered = results  # Keep all in other cases
 
                                                         if not filtered.empty:
-                                                            results_per_obj.setdefault(i, []).append(filtered)  # Append filtered DataFrame to list
+                                                            results_list.append(filtered)  # Append filtered DataFrame to list
                                                     #print(results)
-                                                    pass
                                                     continue
                                         else:
                                             find_short_seq = find_tcg_repeats(seq, chrom, seq_star, seq_end, short_seq, min_repeats=2)
-                                            #print(
-                                            #    "Though we can not find out the precise location, we can find relevant position.",
-                                            #    "\n", find_short_seq)
+                                            print(
+                                                "Though we can not find out the precise location, we can find relevant position.",
+                                                "\n", find_short_seq)
                                             continue
     else:
-        chromosome = data[i].get("chromosome")
-        cDNA_HGVS_standardized_form = data[i].get("cDNA_HGVS_standardized_form")
-        Proteinvariant_HGVS_standardized_form = data[i].get("Proteinvariant_HGVS_standardized_form")
-        mDNA_HGVS_standardized_form = data[i].get("mDNA_HGVS_standardized_form")
-        gDNA_standardized_form = data[i].get("gDNA_standardized_form")
-        transcription_id = data[i].get("transcription_id")
+        chromosome = data.get("chromosome")
+        cDNA_HGVS_standardized_form = data.get("cDNA_HGVS_standardized_form")
+        Proteinvariant_HGVS_standardized_form = data.get("Proteinvariant_HGVS_standardized_form")
+        mDNA_HGVS_standardized_form = data.get("mDNA_HGVS_standardized_form")
+        gDNA_standardized_form = data.get("gDNA_standardized_form")
+        transcription_id = data.get("transcription_id")
+        results = None
+
+        # Normalize stop codon in 3-letter code: p.Arg45* → p.Arg45Ter, p.Arg45X → p.Arg45Ter
+        # 1-letter code (e.g. p.S45*, p.S45X) stays unchanged
+        if Proteinvariant_HGVS_standardized_form:
+            Proteinvariant_HGVS_standardized_form = re.sub(
+                r'(p\.[A-Z][a-z]{2}\d+)[*X]',
+                r'\1Ter',
+                Proteinvariant_HGVS_standardized_form
+            )
+
+        # Clean up Proteinvariant_HGVS_standardized_form
+        if Proteinvariant_HGVS_standardized_form and "fs" in Proteinvariant_HGVS_standardized_form:
+            Proteinvariant_HGVS_standardized_form = ""
+        elif (cDNA_HGVS_standardized_form and Proteinvariant_HGVS_standardized_form and
+              not re.match(r'^p\.[A-Z]\d+[A-Z]$', Proteinvariant_HGVS_standardized_form) and
+              not re.match(r'^p\.[A-Z][a-z]{2}\d+[A-Z][a-z]{2}$', Proteinvariant_HGVS_standardized_form)):
+            Proteinvariant_HGVS_standardized_form = ""
 
         if cDNA_HGVS_standardized_form != "":
 
@@ -2338,8 +2249,7 @@ for i in range(len(data)):
                     # ISCN parser already returns complete columns (Gene, Variant Description, etc.)
                     # so append directly without additional column inserts
                     output_variant_description = cDNA_HGVS_standardized_form
-                    gene_symbol = "/"
-
+                    
                 elif (Proteinvariant_HGVS_standardized_form != "" and
                         "fs" not in Proteinvariant_HGVS_standardized_form and
                         "del" not in Proteinvariant_HGVS_standardized_form and
@@ -2365,15 +2275,13 @@ for i in range(len(data)):
             except Exception as e:
                 # Handle exception here, print error info
                 print(f"Error calling normalize_variant_final: {e}")
-                continue
             if results is not None:
                 # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
                 results.insert(0, 'Gene Symbol', gene_symbol)
 
                 # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                 results.insert(1, 'Variant Description', output_variant_description)
-                results_per_obj.setdefault(i, []).append(results)
-            continue
+                results_list.append(results)
         elif Proteinvariant_HGVS_standardized_form != "":
             output_variant_description = Proteinvariant_HGVS_standardized_form
             try:
@@ -2386,15 +2294,13 @@ for i in range(len(data)):
             except Exception as e:
                 # Handle exception here, print error info
                 print(f"Error calling normalize_variant_final: {e}")
-                continue
             if results is not None:
                 # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
                 results.insert(0, 'Gene Symbol', gene_symbol)
 
                 # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                 results.insert(1, 'Variant Description', output_variant_description)
-                results_per_obj.setdefault(i, []).append(results)
-            continue
+                results_list.append(results)
         elif mDNA_HGVS_standardized_form != "":
             output_variant_description = mDNA_HGVS_standardized_form
             try:
@@ -2403,48 +2309,15 @@ for i in range(len(data)):
             except Exception as e:
                 # Handle exception here, print error info
                 print(f"Error calling normalize_variant_final: {e}")
-                continue
             if results is not None:
                 # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
                 results.insert(0, 'Gene Symbol', gene_symbol)
 
                 # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                 results.insert(1, 'Variant Description', output_variant_description)
-                results_per_obj.setdefault(i, []).append(results)
-            continue
+                results_list.append(results)
         elif gDNA_standardized_form != "":
             output_variant_description = gDNA_standardized_form
-            # Directly parse genome-range variants (e.g. g.12345_67890del / g.12345_67890dup)
-            # These large-fragment CNVs cannot be processed via normalize_variant_final
-            gdna_clean = str(gDNA_standardized_form).replace(" ", "")
-            gdna_match = re.match(r'^g\.(\d+)_(\d+)(del|dup)([ACGTacgt]*)$', gdna_clean)
-            if gdna_match:
-                chrom_val = ""
-                if chromosome != "":
-                    chrom_val = chromosome
-                elif gene_symbol != "":
-                    gff_path = os.path.join(os.path.dirname(__file__), "refactored_gff_simple.txt")
-                    if os.path.exists(gff_path):
-                        gff = pd.read_csv(gff_path, sep=" ")
-                        match_rows = gff[gff["GeneSymbol"] == gene_symbol]
-                        if not match_rows.empty:
-                            chrom_val = str(match_rows.iloc[0]["chromosome"])
-                start_pos = int(gdna_match.group(1))
-                end_pos = int(gdna_match.group(2))
-                results = pd.DataFrame([{
-                    'Gene Symbol': gene_symbol if gene_symbol else "/",
-                    'Variant Description': output_variant_description,
-                    'Transcript': "/",
-                    'Chromosome': chrom_val,
-                    'Start': start_pos,
-                    'End': end_pos,
-                    'Reference': "/",
-                    'Alternate': "/",
-                    'Protein': "/",
-                    'Strand': "/"
-                }])
-                results_per_obj.setdefault(i, []).append(results)
-                continue
             try:
                 if chromosome != "":
                     results = normalize_variant_final(genesymbol=gene_symbol,
@@ -2453,41 +2326,237 @@ for i in range(len(data)):
                     results = normalize_variant_final(genesymbol=gene_symbol,
                                                       g_DNA_input=gDNA_standardized_form)
             except Exception as e:
+                # Handle exception here, print error info
                 print(f"Error calling normalize_variant_final: {e}")
-                continue
             if results is not None:
+                # Insert 'Gene Symbol' column at first position, all values set to gene_symbol
                 results.insert(0, 'Gene Symbol', gene_symbol)
+
+                # Insert 'Variant Description' column at second position, all values set to V_NLP_Loc
                 results.insert(1, 'Variant Description', output_variant_description)
-                results_per_obj.setdefault(i, []).append(results)
-            continue
+                results_list.append(results)
 
-# Merge standardization results into JSON data
-if results_per_obj:
-    for idx, df_list in results_per_obj.items():
-        if df_list:
-            combined = pd.concat(df_list, ignore_index=True)
-            # Drop unnecessary columns
-            if 'Ref_Seq' in combined.columns:
-                combined = combined.drop(columns=['Ref_Seq'])
-            if 'Variant' in combined.columns:
-                combined = combined.drop(columns=['Variant'])
-            # Rename columns per specification
-            combined = combined.rename(columns={
-                'Reference': 'Ref',
-                'Alternate': 'Alt',
-                'Chromosome': 'Chr',
-                'Gene Symbol': 'Gene'
-            })
-            # Convert to list of dicts
-            standardization = combined.to_dict(orient='records')
-            data[idx]['standardization'] = standardization
+    return results_list
 
-# Save updated JSON with standardization merged in
-output_json_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), csv_name.replace('.csv', '.json'))
-os.makedirs(os.path.dirname(output_json_path), exist_ok=True)
-with open(output_json_path, "w", encoding="utf-8") as f:
-    json.dump(data, f, ensure_ascii=False, indent=2)
-print(f"Merged JSON saved to {output_json_path}")
+reader = FastaReader("../hg38_database/chromosome/")
+def process_row(i, row_dict):
+    """
+    Process a single row from answer_list (executed in a subprocess)
+    Args:
+        i        : Row index
+        row_dict : Dictionary form of the row
+    Returns:
+        pd.DataFrame: DataFrame containing all prediction results for this row (with index column added), returns empty DataFrame if no results
+    """
 
-# Print completion message
-print("VarSem tool completed successfully")
+
+    # gene_symbol = row_dict['genesymbol']
+    # V_NLP_Loc = row_dict['variant_standard']
+    # pmid = row_dict['pmid']
+    #
+    # input_description = row_dict["input_description"]
+    #
+    # # Call external function for prediction
+    # results_list = []
+    # results_list = run_normalize_plus(results_list, gene_symbol, V_NLP_Loc)
+    #
+    # if results_list:
+    #     # Merge all prediction results for this row
+    #     final_df = pd.concat(results_list, ignore_index=True)
+    #     # Insert pmid column at the front
+    #     final_df.insert(0, 'pmid', pmid)
+    #     final_df['input_description'] = input_description
+    #     return final_df
+    # else:
+    #     # No prediction results, return empty DataFrame
+    #     return pd.DataFrame()
+
+    input_description = row_dict['input_description']
+    # ``index`` identifies the source text and may be shared by many
+    # variants.  ``var_index`` is the unique per-variant key assigned by the
+    # batch LLM stage; retain the fallback for older A.json files.
+    index = row_dict.get('index')
+    var_index = row_dict.get('var_index', index)
+
+    results_list = []
+    results_list = run_normalize_plus(results_list, row_dict)
+
+    if results_list:
+        # Merge all prediction results for this row
+        final_df = pd.concat(results_list, ignore_index=True)
+        # Keep both source-item index and the unique variant identity in B.csv.
+        final_df.insert(0, 'var_index', var_index)
+        final_df.insert(1, 'index', index)
+        final_df['input_description'] = input_description
+        # These spans are assigned while the LLM still has the complete source
+        # abstract.  Carry them into B.csv so every stage retains a direct
+        # pointer back to the original mention.
+        final_df['abstract_start'] = row_dict.get('abstract_start')
+        final_df['abstract_end'] = row_dict.get('abstract_end')
+        return final_df
+    else:
+        # No prediction results, return empty DataFrame
+        return pd.DataFrame()
+
+
+def merge_standardization_results(json_data, csv_df):
+    """Attach B.csv rows to their A.json variant using ``var_index``.
+
+    The legacy ``index`` field identifies the source text and can therefore be
+    shared by several variants.  ``var_index`` is preferred whenever present;
+    the fallback keeps older batch files readable.
+    """
+    join_column = 'var_index' if 'var_index' in csv_df.columns else 'index'
+    # C.json has a stable top-level cDNA attribute for protein-HGVS and
+    # VarLingua records, including variants that cannot be normalized to a
+    # genomic location. The value is filled from B.csv below when a normalized
+    # cDNA is found.
+    def requires_cdna(obj):
+        return bool(obj.get('Proteinvariant_HGVS_standardized_form')) or obj.get('type') == 'VarLingua'
+
+    for obj in json_data:
+        if requires_cdna(obj):
+            obj['cDNA'] = obj.get('cDNA_HGVS_standardized_form') or ''
+    if join_column not in csv_df.columns:
+        return json_data
+
+    for key_val, group in csv_df.groupby(join_column, sort=True):
+        for obj in json_data:
+            if obj.get(join_column) == key_val:
+                rows = group.copy()
+                for column in ['var_index', 'index', 'input_description', 'Ref_Seq']:
+                    if column in rows.columns:
+                        rows = rows.drop(columns=[column])
+                rows = rows.rename(columns={
+                    'Gene Symbol': 'Gene',
+                    'Chromosome': 'Chr',
+                    'Reference': 'Ref',
+                    'Alternate': 'Alt'
+                })
+                std_cols = ['Gene', 'Variant Description', 'Transcript', 'Chr',
+                            'Start', 'End', 'Ref', 'Alt', 'Protein', 'Strand']
+                available_cols = [column for column in std_cols if column in rows.columns]
+                standardized_rows = rows[available_cols].to_dict(orient='records')
+                # B.csv already exposes the normalized cDNA notation as
+                # ``Variant``.  C.json uses an explicit ``cDNA`` attribute
+                # whenever its source A.json record is protein-HGVS or
+                # VarLingua, so consumers need not infer it from a display
+                # field.
+                if requires_cdna(obj):
+                    cdna_values = group['Variant'].tolist() if 'Variant' in group.columns else []
+                    nonempty_cdna_values = [value for value in cdna_values if value]
+                    if nonempty_cdna_values:
+                        obj['cDNA'] = nonempty_cdna_values[0]
+                    for result, cdna in zip(standardized_rows, cdna_values):
+                        result['cDNA'] = cdna
+                obj['standardization'] = standardized_rows
+                break
+    return json_data
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--input_file', required=True, help='Path to input JSON file (array of objects)')
+    parser.add_argument('--output_file', required=True, help='Path to output CSV file')
+    parser.add_argument('--max_workers', type=int, default=24, help='Number of parallel workers (default: 24)')
+    args = parser.parse_args()
+
+    max_workers = args.max_workers
+
+    # Read JSON file, expecting a list (each element is a dictionary)
+    with open(args.input_file, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    if not isinstance(data, list):
+        print("ERROR: Input file must contain a JSON array.")
+
+    # A.json may come from an older LLM batch exporter and lack the unique
+    # per-variant key.  Assign it from the actual JSON order (and normalize
+    # any stale values) before workers create B.csv rows.
+    for var_index, row in enumerate(data, start=1):
+        if isinstance(row, dict):
+            row['var_index'] = var_index
+
+
+    # Prepare tasks: use enumeration index as first parameter (or use existing 'index' field from the row)
+    # If JSON already has 'index' field, change to: tasks = [(row['index'], row) for row in data]
+    tasks = [(i, row) for i, row in enumerate(data)]
+
+    # Use process pool (set workers based on CPU cores)
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(process_row, i, row_dict): i
+                   for i, row_dict in tasks}
+
+        # Collect all non-empty prediction results
+        all_results = []
+
+        # Periodic save related variables
+        last_save_time = time.time()
+        save_interval = 3600  # 1 hour = 3600 seconds
+
+        # tqdm progress bar
+        with tqdm(total=len(futures), desc="Processing", unit="row") as pbar:
+            for future in as_completed(futures):
+                try:
+                    df = future.result()
+                    if not df.empty:
+                        all_results.append(df)
+                except Exception as e:
+                    print(f"\nTask {futures[future]} error: {e}")
+                pbar.update(1)
+
+                # Periodic save of intermediate results
+                current_time = time.time()
+                if current_time - last_save_time >= save_interval:
+                    if all_results:
+                        # Merge all current results
+                        temp_df = pd.concat(all_results, ignore_index=True)
+                        temp_df.to_csv('./final_predictions.csv', index=False)
+                        print(f"\n[Auto Save] Saved {len(temp_df)} prediction results to final_predictions.csv")
+                    else:
+                        print("\n[Auto Save] No prediction results yet, skip saving")
+                    last_save_time = current_time
+
+    # Final merge of all results and export.  Even when no variant can be
+    # normalized, emit an empty B.csv and a C.json containing the clean A.json
+    # objects so the three-stage contract remains intact.
+    output_path = args.output_file
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    final_all = pd.concat(all_results, ignore_index=True) if all_results else pd.DataFrame()
+    # Preserve the A.json order in B.csv.  var_index is the authoritative key;
+    # fall back to the legacy source-item index for old inputs.
+    sort_column = 'var_index' if 'var_index' in final_all.columns else 'index'
+    if sort_column in final_all.columns:
+        final_all = final_all.sort_values(by=sort_column).reset_index(drop=True)
+
+    # B.csv is the user-facing normalization table.  Keep its schema stable
+    # while including the source-abstract character span assigned in A.json.
+    csv_columns = [
+        'var_index', 'index', 'Gene Symbol', 'Variant Description',
+        'Transcript', 'Chromosome', 'Start', 'End', 'Variant',
+        'Reference', 'Alternate', 'Protein', 'Strand',
+        'abstract_start', 'abstract_end'
+    ]
+    for column in csv_columns:
+        if column not in final_all.columns:
+            final_all[column] = ''
+    csv_output = final_all[csv_columns]
+    csv_output.to_csv(output_path, index=False)
+    print(f"\nPrediction complete! Processed {len(data)} rows, obtained {len(final_all)} prediction results.")
+    print(f"Final results saved to {output_path}")
+
+    # === Merge CSV standardization results into JSON ===
+    # Use the augmented A.json objects loaded above so var_index is present in
+    # C.json even when the input file predates this identity field.
+    json_data = [dict(row) for row in data]
+
+    # Merge from the full internal frame so C.json retains Start/End and other
+    # standardization fields even though those columns are intentionally not
+    # exposed in B.csv.
+    json_data = merge_standardization_results(json_data, final_all)
+
+    # Save C.json separately so A.json remains the clean LLM output.
+    json_output_path = output_path.replace('.csv', '_merged.json')
+    with open(json_output_path, 'w', encoding='utf-8') as f:
+        json.dump(json_data, f, ensure_ascii=False, indent=2)
+    print(f"Merged JSON saved to {json_output_path}")

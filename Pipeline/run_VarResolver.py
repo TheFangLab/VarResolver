@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Unified VarSem Launcher
+Unified VarResolver Launcher
 
 Usage:
   # batch mode (input is a JSON file path)
-  python run_varsem.py --model ChatGPT --mode batch --input ./batch_input.json --output ./results/
+  python run_VarResolver.py --model ChatGPT --mode batch --input ./batch_input.json --output ./results/
 
   # single mode (input is text content)
-  python run_varsem.py --model DeepSeek --mode single --input "BRCA1 c.123C>T" --output ./results/
+  python run_VarResolver.py --model DeepSeek --mode single --input "BRCA1 c.123C>T" --output ./results/
 
   # optional --api_key to specify API Key (reads environment variable by default)
   # DeepSeek default base_url=https://api.deepseek.com, can be overridden via --base_url
@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -37,7 +38,9 @@ MODEL_CONFIG = {
     "DeepSeek": {
         "dir": "DeepSeek",
         "class": "DeepSeekReasoner",
-        "model": "deepseek-reasoner",
+        # Default to the requested fast DeepSeek deployment.  It remains
+        # overrideable for an account-specific API model alias.
+        "model": "deepseek-v4-flash",
         "api_key_env": "DEEPSEEK_API_KEY",
         "has_base_url": True,
         "default_base_url": "https://api.deepseek.com",
@@ -56,7 +59,7 @@ PROMPT_RULE = """You are an expert model for extracting and standardizing natura
 
 - `region` options: codon, intron, exon, 5_prime, 3_prime, UNK
 - `index`: If region is codon/intron/exon, fill specific number (multi-digit connected by underscores, e.g., 300_301); if 5_prime or 3_prime, fill "UNK" (or UNK per context)
-- `relative_index`: Position relative to that region (e.g., 5th site in exon5 write as 5; upstream 4bp write as -4; 2nd base of codon write as 2; final site of exon4 write as -1; 20-22th deletion write as 20_22; first site of exon4 if unknown write UNK)
+- `relative_index`: Position relative to that region (e.g., 5th site in exon5 write as 5; upstream 4bp write as -4; 2nd base of codon write as 2; final site of exon4 write as -1; 20-22th deletion write as 20_22; first site of exon4 is +1; if unknown write UNK)
 - 'variant':
   - Single nucleotide: snv_A>G
   - Complete codon substitution: snv_CGA>TGA (if available, rather than snv_T>G)
@@ -64,7 +67,7 @@ PROMPT_RULE = """You are an expert model for extracting and standardizing natura
   - deletion: del_ATG / del_UNK
   - insertion: ins_AT / ins_UNK
   - delins: delins_GG>AA
-  - tandem repeat(Prioritize using HGVS for this type as RULE: Tandem Repeats; just convert to VarLingua only when absolutely necessary.): TR_CAG3>4 (Applies when the number of repeats of a sequence unit is 2 and changes; 'CAG' is the repeated unit, '3>4' indicates the repeat count changes from 3 to 4.) --> Usually, apply tandem repeats when the original text contains keywords like "repeat".
+  - tandem repeat(Prioritize using HGVS for this type as RULE: Tandem Repeats; just convert to VarLingua only when absolutely necessary.): TR_CAG3>4 (Applies when the number of repeats of a sequence unit is ≥ 2 and changes; 'CAG' is the repeated unit, '3>4' indicates the repeat count changes from 3 to 4.) --> Usually, apply tandem repeats when the original text contains keywords like "repeat".
   - Use UNK for undeterminable sequences.
 
 pos_law:
@@ -234,14 +237,14 @@ Now, please process the following input (you have many steps, execute quickly, e
 
 
 def import_model_module(model_name: str):
-    """Dynamically import the varsem.py module for the specified model"""
+    """Dynamically import the VarResolver.py module for the specified model"""
     cfg = MODEL_CONFIG[model_name]
-    model_file = os.path.join(SCRIPT_DIR, cfg["dir"], "varsem.py")
+    model_file = os.path.join(SCRIPT_DIR, cfg["dir"], "VarResolver.py")
     if not os.path.exists(model_file):
         print(f"Error: model file not found: {model_file}")
         sys.exit(1)
 
-    spec = importlib.util.spec_from_file_location(f"varsem_{model_name}", model_file)
+    spec = importlib.util.spec_from_file_location(f"VarResolver_{model_name}", model_file)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod, cfg
@@ -316,16 +319,24 @@ def batch_mode(args):
     # Switch to model directory so batch_process's ./output/ points to model dir
     model_dir = os.path.join(SCRIPT_DIR, cfg["dir"])
     original_cwd = os.getcwd()
+    batch_started_at = time.time()
     os.chdir(model_dir)
     try:
         print(f"Running batch process in: {model_dir}")
+        request_options = {
+            "temperature": args.temperature,
+            "max_tokens": args.max_tokens,
+            "thinking": args.thinking,
+            "reasoning_effort": args.reasoning_effort,
+        } if args.model == "DeepSeek" else None
         mod.batch_process(
             json_file_path=input_path,
             reasoner=reasoner,
             prompt_rule=PROMPT_RULE,
-            model=cfg["model"],
+            model=(args.deepseek_model if args.model == "DeepSeek" else cfg["model"]),
             max_workers=args.max_workers,
             save_interval=1000,
+            request_options=request_options,
         )
     finally:
         os.chdir(original_cwd)
@@ -338,7 +349,9 @@ def batch_mode(args):
         count = 0
         for fname in os.listdir(model_output):
             src = os.path.join(model_output, fname)
-            if os.path.isfile(src):
+            # Copy only artifacts produced by this invocation (A.json, B.csv,
+            # and C_merged.json), rather than stale files from earlier runs.
+            if os.path.isfile(src) and os.path.getmtime(src) >= batch_started_at - 1:
                 shutil.copy2(src, os.path.join(output_dir, fname))
                 count += 1
         print(f"Copied {count} result file(s) to: {output_dir}")
@@ -358,9 +371,19 @@ def single_mode(args):
 
     # Call LLM
     prompt = PROMPT_RULE + args.input
-    print(f"Calling {args.model} ({cfg['model']}) ...")
+    selected_model = args.deepseek_model if args.model == "DeepSeek" else cfg["model"]
+    print(f"Calling {args.model} ({selected_model}) ...")
     result = reasoner.ask_with_reasoning(
-        prompt=prompt, model=cfg["model"], stream=True, silent=False
+        prompt=prompt,
+        model=selected_model,
+        stream=True,
+        silent=False,
+        **({
+            "temperature": args.temperature,
+            "max_tokens": args.max_tokens,
+            "thinking": args.thinking,
+            "reasoning_effort": args.reasoning_effort,
+        } if args.model == "DeepSeek" else {}),
     )
 
     if result.get("error"):
@@ -370,31 +393,58 @@ def single_mode(args):
     answer = result.get("answer", "")
     parsed = parse_result_json(answer)
     variants = parsed.get("standardized_variants", [])
+    if not isinstance(variants, list):
+        print("Error: standardized_variants must be an array")
+        sys.exit(1)
     print(f"Extracted {len(variants)} variant(s)")
 
-    # Prepare output
+    # Construct the same A.json contract used by batch mode.  ``index`` is
+    # the source-text identifier (there is one source text in single mode),
+    # while ``var_index`` remains unique for each extracted variant.
+    a_records = []
+    locate_span = getattr(mod, "find_abstract_span", None)
+    for var_index, variant in enumerate(variants, start=1):
+        if not isinstance(variant, dict):
+            print(f"Warning: skipping non-object variant at position {var_index}")
+            continue
+        record = dict(variant)
+        record["index"] = 1
+        record["var_index"] = var_index
+        if callable(locate_span):
+            record["abstract_start"], record["abstract_end"] = locate_span(args.input, record)
+        else:
+            record["abstract_start"] = None
+            record["abstract_end"] = None
+        a_records.append(record)
+
+    # Prepare A/B/C output paths.  The batch standardizer creates B.csv and
+    # C.json from this A.json, so both modes share one schema and merge logic.
     output_dir = os.path.abspath(args.output)
     os.makedirs(output_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    json_name = f"standardized_variants_{timestamp}.json"
+    json_name = f"single_results_{timestamp}.json"
     json_path = os.path.join(output_dir, json_name)
+    csv_path = os.path.join(output_dir, f"single_results_{timestamp}.csv")
 
-    # Save JSON
+    # Save A.json
     with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(variants, f, ensure_ascii=False, indent=2)
-    print(f"JSON saved: {json_path}")
+        json.dump(a_records, f, ensure_ascii=False, indent=2)
+    print(f"A.json saved: {json_path}")
 
-    # Run run_varsem_tool.py
+    # Run exactly the same batch standardizer used by batch mode.  This emits
+    # B.csv with the shared column order and C.json with var_index merging.
     tool_dir = os.path.join(SCRIPT_DIR, "src")
     cmd = [
         "python",
-        "run_varsem_tool.py",
-        "--file_path",
+        "batch_run_VarResolver_tool.py",
+        "--input_file",
         json_path,
-        "--csv_name",
-        json_path,
+        "--output_file",
+        csv_path,
+        "--max_workers",
+        str(args.max_workers),
     ]
-    print("Running VARSEM standardization tool ...")
+    print("Running VarResolver standardization tool ...")
     proc = subprocess.Popen(
         cmd,
         cwd=tool_dir,
@@ -411,8 +461,8 @@ def single_mode(args):
     if proc.returncode != 0:
         print(f"Warning: standardization tool exited with code {proc.returncode}")
     else:
-        #print(f"Standardization merged into JSON: {json_path}")
-        pass
+        print(f"B.csv saved: {csv_path}")
+        print(f"C.json saved: {csv_path.replace('.csv', '_merged.json')}")
 
     print("=== Single mode completed ===")
 
@@ -422,7 +472,7 @@ def single_mode(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Unified VarSem Launcher"
+        description="Unified VarResolver Launcher"
     )
     parser.add_argument(
         "--model",
@@ -461,6 +511,43 @@ def main():
         type=int,
         default=24,
         help="Batch mode concurrency (default: 24)",
+    )
+    parser.add_argument(
+        "--deepseek_model",
+        default=MODEL_CONFIG["DeepSeek"]["model"],
+        help="DeepSeek model id (default: deepseek-v4-flash; used by both single and batch)",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.01,
+        help="Sampling temperature (default: 0.01)",
+    )
+    parser.add_argument(
+        "--max_tokens",
+        type=int,
+        default=10000,
+        help="Maximum output tokens (default: 10000)",
+    )
+    thinking_group = parser.add_mutually_exclusive_group()
+    thinking_group.add_argument(
+        "--thinking",
+        dest="thinking",
+        action="store_true",
+        default=True,
+        help="Enable DeepSeek thinking/reasoning mode (default)",
+    )
+    thinking_group.add_argument(
+        "--no-thinking",
+        dest="thinking",
+        action="store_false",
+        help="Disable DeepSeek thinking mode",
+    )
+    parser.add_argument(
+        "--reasoning_effort",
+        choices=["low", "medium", "high"],
+        default=None,
+        help="Optional reasoning level (low/medium/high); omitted by default for API compatibility",
     )
 
     args = parser.parse_args()

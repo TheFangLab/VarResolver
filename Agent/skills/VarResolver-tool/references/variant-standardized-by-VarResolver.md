@@ -1,6 +1,6 @@
 ---
-name: variant-standardized-by-varsem
-description: Execute the varsem tool by invoking run_varsem_tool.py as a subprocess, passing input JSON and generating a standardized CSV output.
+name: variant-standardized-by-VarResolver
+description: Execute the VarResolver tool by invoking run_VarResolver_tool.py as a subprocess, passing input JSON and generating a standardized CSV output.
 ---
 
 # Execution steps (harness engineering)
@@ -12,13 +12,13 @@ TOOL_DIR="./Tool"
 export PYTHONWARNINGS="ignore"
 
 # Step 2: Construct command
-# varsem_name and csv_name are provided as inputs
-# Example: varsem_name="variants_20260428.json", csv_name="standardized_variants_20260428.csv"
-COMMAND="python run_varsem_tool.py --file_path ../${varsem_name} --csv_name ${csv_name}"
+# VarResolver_name and csv_name are provided as inputs
+# Example: VarResolver_name="variants_20260428.json", csv_name="standardized_variants_20260428.csv"
+COMMAND="python run_VarResolver_tool.py --file_path ../${VarResolver_name} --csv_name ${csv_name}"
 
 # Step 3: Execute in Tool directory (no timeout, no manual kill)
 cd "${TOOL_DIR}"
-python -u run_varsem_tool.py --file_path "../${varsem_name}" --csv_name "../${csv_name}" 2>&1
+python -u run_VarResolver_tool.py --file_path "../${VarResolver_name}" --csv_name "../${csv_name}" 2>&1
 
 # Step 4 and 5: Output streams automatically; wait for completion.
 # Exit status is returned by the subprocess.
@@ -28,7 +28,7 @@ python -u run_varsem_tool.py --file_path "../${varsem_name}" --csv_name "../${cs
 
 The above script assumes a Unix-like environment (Linux/macOS). For PowerShell, replace with equivalent.
 
-varsem_name (input JSON filename) and csv_name (desired CSV output filename) must be provided.
+VarResolver_name (input JSON filename) and csv_name (desired CSV output filename) must be provided.
 
 The JSON file is expected to be in the parent directory of Tool/ (i.e., ../ relative to Tool).
 

@@ -1,0 +1,74 @@
+[
+  {
+    "genesymbol": "PYGM",
+    "transcription_id": "",
+    "input_description": "nonsense mutation at codon 540 in exon 14, changing glutamic acid to stop codon (E540X)",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "",
+    "Proteinvariant_HGVS_standardized_form": "p.Glu540Ter",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 3
+  },
+  {
+    "genesymbol": "PYGM",
+    "transcription_id": "",
+    "input_description": "splice-junction mutation at the 5' splice site of intron 14 (1844+G-->A)",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "c.1844+1G>A",
+    "Proteinvariant_HGVS_standardized_form": "",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 3
+  },
+  {
+    "genesymbol": "NF2",
+    "transcription_id": "",
+    "input_description": "169 C-->T point mutation at codon 57 of exon 2",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "c.169C>T",
+    "Proteinvariant_HGVS_standardized_form": "",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 2
+  },
+  {
+    "genesymbol": "NF2",
+    "transcription_id": "",
+    "input_description": "silent 1113 C-->T point mutation at codon 371 of exon 11",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "c.1113C>T",
+    "Proteinvariant_HGVS_standardized_form": "",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 2
+  },
+  {
+    "genesymbol": "NF2",
+    "transcription_id": "",
+    "input_description": "deletion at nucleotide 720 G (codon 240) of exon 8",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "c.720delG",
+    "Proteinvariant_HGVS_standardized_form": "",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 2
+  },
+  {
+    "genesymbol": "APC",
+    "transcription_id": "",
+    "input_description": "a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99) was identified.",
+    "chromosome": "",
+    "cDNA_HGVS_standardized_form": "",
+    "Proteinvariant_HGVS_standardized_form": "p.Arg99Trp",
+    "mDNA_HGVS_standardized_form": "",
+    "gDNA_standardized_form": "",
+    "type": "HGVS",
+    "index": 1
+  }
+]

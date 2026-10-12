@@ -1,0 +1,33 @@
+index,Gene Symbol,Variant Description,Transcript,Chromosome,Start,End,Variant,Reference,Alternate,Protein,Ref_Seq,Strand,input_description
+1,APC,p.Arg99Trp,NM_001354906.2,5,112819176,112819176,c.295A>T,A,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407469.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407467.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407460.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407459.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407458.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407457.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407455.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407454.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407452.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407450.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407456.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407448.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407449.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_000038.6,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001127510.3,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001354895.2,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407470.1,5,112819176,112819176,c.295A>T,A,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001354899.2,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001354903.2,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001407447.1,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+1,APC,p.Arg99Trp,NM_001354896.2,5,112767263,112767263,c.295C>T,C,T,Arg99Trp,\,+,a C-->T polymorphism at nucleotide 333 (Arg-->Trp at codon 99)
+2,NF2,c.720delG,NM_181832.3,22,29661246,29661246,c.720del,TG,T,Gly240~,GGGGCTT,+,deletion at nucleotide 720 G (codon 240) of exon 8
+2,NF2,c.720delG,NM_000268.4,22,29661246,29661246,c.720del,TG,T,Gly240~,GGGGCTT,+,deletion at nucleotide 720 G (codon 240) of exon 8
+2,NF2,c.720delG,NM_001407053.1,22,29665013,29665013,c.720del,AG,A,Lys240~,TAAGAAA,+,deletion at nucleotide 720 G (codon 240) of exon 8
+2,NF2,c.720delG,NM_001407056.1,22,29665013,29665013,c.720del,AG,A,Lys240~,TAAGAAA,+,deletion at nucleotide 720 G (codon 240) of exon 8
+2,NF2,c.720delG,NM_001407060.1,22,29661246,29661246,c.720del,TG,T,Gly240~,GGGGCTT,+,deletion at nucleotide 720 G (codon 240) of exon 8
+2,NF2,c.720delG,NM_001407062.1,22,29668424,29668424,c.720del,AG,A,Arg240~,CAGGGAG,+,deletion at nucleotide 720 G (codon 240) of exon 8
+2,NF2,c.720delG,NM_001407066.1,22,29661246,29661246,c.720del,TG,T,Gly240~,GGGGCTT,+,deletion at nucleotide 720 G (codon 240) of exon 8
+2,NF2,c.720delG,NM_016418.5,22,29661246,29661246,c.720del,TG,T,Gly240~,GGGGCTT,+,deletion at nucleotide 720 G (codon 240) of exon 8
+2,NF2,c.720delG,NM_181825.3,22,29661246,29661246,c.720del,TG,T,Gly240~,GGGGCTT,+,deletion at nucleotide 720 G (codon 240) of exon 8
+3,PYGM,c.1844+1G>A,NM_001164716.1,11,64750444,64750444,c.1844+1G>A,C,T,\,\,-,"The second family carried a splice-junction mutation at the 5' splice site of intron 14 (1844+G-->A), previously reported in one Caucasian patient and in a consanguineous Druze family."

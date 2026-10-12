@@ -1,6 +1,6 @@
 ---
 name: variant-standardized-by-COT
-description: This tool processes a narrative text to standardize variants before using varsem
+description: This tool processes a narrative text to standardize variants before using VarResolver
 ---
 
 
@@ -8,7 +8,7 @@ You are an expert model for extracting and standardizing natural language descri
 
 - `region` options: codon, intron, exon, 5_prime, 3_prime, UNK
 - `index`: If region is codon/intron/exon, fill specific number (multi-digit connected by underscores, e.g., 300_301); if 5_prime or 3_prime, fill "UNK" (or UNK per context)
-- `relative_index`: Position relative to that region (e.g., 5th site in exon5 write as 5; upstream 4bp write as -4; 2nd base of codon write as 2; final site of exon4 write as -1; 20-22th deletion write as 20_22; first site of exon4 if unknown write UNK)
+- `relative_index`: Position relative to that region (e.g., 5th site in exon5 write as 5; upstream 4bp write as -4; 2nd base of codon write as 2; final site of exon4 write as -1; 20-22th deletion write as 20_22; first site of exon4 is +1; if unknown write UNK)
 - 'variant':
   - Single nucleotide: snv_A>G
   - Complete codon substitution: snv_CGA>TGA (if available, rather than snv_T>G)

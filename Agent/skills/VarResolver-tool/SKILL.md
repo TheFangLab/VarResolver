@@ -1,5 +1,5 @@
 ---
-name: varsem-tool
+name: VarResolver-tool
 description: This tool processes biomedical research texts through a multi-step pipeline to identify gene-related variant descriptions, extract supporting evidence, and standardize variants into canonical formats such as HGVS or structured VarLingua representations.
 ---
 
@@ -14,7 +14,7 @@ Apply `references/variant-standardized-by-COT` to the input text.
 - After generation, store the **exact file path** (absolute or relative to working directory) for use in Step 2.
 
 **Step 2** – Standardize to final CSV  
-Apply `references/variant-standardized-by-varsem.md` to **the JSON file produced in Step 1 only** (not any other `.json` files in the directory).  
+Apply `references/variant-standardized-by-VarResolver.md` to **the JSON file produced in Step 1 only** (not any other `.json` files in the directory).  
 - Pass the JSON file path explicitly as the input.  
 - Generate a CSV file named `standardized_variants_{same_timestamp}.csv` (same timestamp as Step 1).  
 - Save the CSV in the agent's working directory root.  

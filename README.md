@@ -1,6 +1,6 @@
-# VarSem: An LLM-Based Framework for Variant Standardization from Biomedical Text based on a Novel Canonical Representation
+# VarResolver: Bridging the Semantic-to-Deterministic Gap in Genomic Variant Curation with a Compiler-Inspired LLM Reasoning Framework
 
-## VarSem Pipeline
+## VarResolver Pipeline
 
 Supports three LLM backends:
 - **ChatGPT** (OpenAI)
@@ -27,7 +27,7 @@ The `requirements.txt` file includes all necessary packages (e.g., `openai`, `go
 ### Database Setup
 
 1. Download the database archive from:
-   [https://github.com/TheFangLab/VarSem/releases/tag/Database](https://github.com/TheFangLab/VarSem/releases/tag/Database)
+   [https://github.com/TheFangLab/VarResolver/releases/tag/Database](https://github.com/TheFangLab/VarResolver/releases/tag/Database)
 
 2. Extract the archive into the **pipeline** directory. The resulting structure:
 
@@ -52,7 +52,7 @@ The `requirements.txt` file includes all necessary packages (e.g., `openai`, `go
    ├── ChatGPT/
    ├── DeepSeek/
    ├── Gemini/
-   ├── run_varsem.py
+   ├── run_VarResolver.py
    ├── requirements.txt
    └── README.md
    ```
@@ -76,7 +76,7 @@ export GEMINI_API_KEY="your-key-here"
 
 **Option B: Command-line argument (`--api_key`)**
 ```bash
-python run_varsem.py --model DeepSeek --mode single --input "BRCA1 c.123C>T" --output ./results/ --api_key "your-key-here"
+python run_VarResolver.py --model DeepSeek --mode single --input "BRCA1 c.123C>T" --output ./results/ --api_key "your-key-here"
 ```
 
 **Option C: Interactive input** — If no key is set via env var or `--api_key`, the program will prompt you to enter it manually.
@@ -88,18 +88,38 @@ python run_varsem.py --model DeepSeek --mode single --input "BRCA1 c.123C>T" --o
 Process a single variant description from text:
 
 ```bash
-python run_varsem.py --model DeepSeek --mode single --input "BRCA1 c.123C>T" --output ./results/
+python run_VarResolver.py --model DeepSeek --mode single --input "BRCA1 c.123C>T" --output ./results/
 ```
+
+Single mode emits the same three-file A/B/C contract as batch mode. Its
+`index` is always `1` (one source text), while `var_index` is sequential for
+each extracted variant.
+
+For DeepSeek, both modes use `deepseek-v4-flash` with thinking enabled by
+default. The shared request options are:
+
+- `--deepseek_model`: model ID; default `deepseek-v4-flash`
+- `--thinking` / `--no-thinking`: enable or disable thinking; default enabled
+- `--temperature`: default `0.01`
+- `--max_tokens`: default `10000`
+- `--reasoning_effort {low,medium,high}`: optional override; omitted by default
+- `--max_workers`: batch concurrency; default `24`
 
 #### Batch Mode
 
 Process multiple variants from a JSON file:
 
 ```bash
-python run_varsem.py --model ChatGPT --mode batch --input ./batch_input.json --output ./results/
+python run_VarResolver.py --model ChatGPT --mode batch --input ./batch_input.json --output ./results/
 ```
 
 The batch input JSON should be an array of objects, each containing variant-related fields (e.g., `input_description`, `genesymbol`, etc.).
+
+Batch output keeps the three stages separate and linked by a unique `var_index`:
+
+- A.json: flattened LLM variants, with 1-based `var_index` and zero-based, half-open source-text offsets `abstract_start` / `abstract_end`.
+- B.csv: local normalization results with columns `var_index`, `index`, `Gene Symbol`, `Variant Description`, `Transcript`, `Chromosome`, `Start`, `End`, `Variant`, `Reference`, `Alternate`, `Protein`, `Strand`, `abstract_start`, `abstract_end`.
+- C.json (`*_merged.json`): A.json with standardization rows merged by `var_index`. Protein-HGVS and VarLingua records always include a top-level `cDNA` value (empty if not normalizable); each standardized result also includes its normalized `cDNA` value.
 
 ### Output Format
 
@@ -122,8 +142,8 @@ The pipeline produces a JSON file with standardization results merged into each 
 
 The pipeline supports multi-core parallel execution for batch mode. To adjust the number of concurrent workers:
 
-- `run_varsem.py`: command-line argument `--max_workers` (default: 24)
-- `src/batch_run_varsem_tool.py`: hardcoded default (2)
+- `run_VarResolver.py`: command-line argument `--max_workers` (default: 24)
+- `src/batch_run_VarResolver_tool.py`: hardcoded default (2)
 
 Increase `max_workers` to speed up batch processing on multi-core systems.
 
@@ -131,23 +151,23 @@ Increase `max_workers` to speed up batch processing on multi-core systems.
 
 ```
 pipeline/
-├── run_varsem.py               # Unified launcher (single & batch modes)
+├── run_VarResolver.py               # Unified launcher (single & batch modes)
 ├── requirements.txt            # Python dependencies
 ├── README.md                   # This file
 │
 ├── src/                        # Standardization engine
-│   ├── run_varsem_tool.py      # Single-mode standardization tool
-│   ├── batch_run_varsem_tool.py  # Batch-mode standardization tool
+│   ├── run_VarResolver_tool.py      # Single-mode standardization tool
+│   ├── batch_run_VarResolver_tool.py  # Batch-mode standardization tool
 │   ├── run_function_new.py     # Core normalization functions
 │   ├── api_*.py                # Supporting API modules
 │   └── ...
 │
 ├── ChatGPT/                    # ChatGPT backend
-│   └── varsem.py
+│   └── VarResolver.py
 ├── DeepSeek/                   # DeepSeek backend
-│   └── varsem.py
+│   └── VarResolver.py
 ├── Gemini/                     # Gemini backend
-│   └── varsem.py
+│   └── VarResolver.py
 │
 └── hg38_database/              # Reference genome database (download separately)
     ├── chromosome/             # Chromosome FASTA files (hg38)
@@ -160,27 +180,27 @@ pipeline/
 
 ---
 
-## VarSem Agent Skill
+## VarResolver Agent Skill
 
-Designed for use with AI coding assistants (e.g., Cursor, Windsurf, Trae IDE) that support skill/tool-based agents. The agent autonomously extracts variant descriptions from narrative biomedical text and standardizes them using the VarSem engine.
+Designed for use with AI coding assistants (e.g., Cursor, Windsurf, Trae IDE) that support skill/tool-based agents. The agent autonomously extracts variant descriptions from narrative biomedical text and standardizes them using the VarResolver engine.
 
 ### Database Setup
 
 1. Download the database archive from:
-   [https://github.com/TheFangLab/VarSem/releases/tag/Database](https://github.com/TheFangLab/VarSem/releases/tag/Database)
+   [https://github.com/TheFangLab/VarResolver/releases/tag/Database](https://github.com/TheFangLab/VarResolver/releases/tag/Database)
 
-2. Extract the archive into the `Agent/` directory. The resulting structure:
+2. Extract the archive into the `agent_version/` directory. The resulting structure:
 
    ```
    agent_version/
    ├── Tool/                    # Standardization engine
    ├── hg38_database/          # Reference genome database
    └── skills/
-       └── varsem-tool/
+       └── VarResolver-tool/
            ├── SKILL.md        # Skill definition for AI agent
            └── references/
                ├── variant-standardized-by-COT.md     # Step 1: Extract variants
-               └── variant-standardized-by-varsem.md  # Step 2: Standardize
+               └── variant-standardized-by-VarResolver.md  # Step 2: Standardize
    ```
 
 ### Workflow
@@ -199,11 +219,11 @@ The AI agent applies the `variant-standardized-by-COT` (Chain-of-Thought) prompt
 
 **Step 2 — Standardize to final CSV**
 
-The agent passes the JSON file from Step 1 to `variant-standardized-by-varsem`, which executes the VarSem standardization engine:
+The agent passes the JSON file from Step 1 to `variant-standardized-by-VarResolver`, which executes the VarResolver standardization engine:
 
 ```bash
 cd Tool
-python run_varsem_tool.py --file_path "../extracted_variants_{timestamp}.json" --csv_name "standardized_variants_{timestamp}.csv"
+python run_VarResolver_tool.py --file_path "../extracted_variants_{timestamp}.json" --csv_name "standardized_variants_{timestamp}.csv"
 ```
 
 This converts the extracted variant descriptions into precise genome coordinates using the hg38 reference genome, producing a CSV file with standardized results.
@@ -231,8 +251,8 @@ The final CSV file (`standardized_variants_{timestamp}.csv`) contains:
 ```
 agent_version/
 ├── Tool/                       # Standardization engine (same as pipeline src/)
-│   ├── run_varsem_tool.py      # Main standardization tool
-│   ├── batch_run_varsem_tool.py  # Batch-mode processing
+│   ├── run_VarResolver_tool.py      # Main standardization tool
+│   ├── batch_run_VarResolver_tool.py  # Batch-mode processing
 │   ├── run_function_new.py     # Core normalization functions
 │   ├── api_*.py                # Supporting API modules
 │   └── ...
@@ -246,9 +266,9 @@ agent_version/
 │   └── ...
 │
 └── skills/
-    └── varsem-tool/
+    └── VarResolver-tool/
         ├── SKILL.md            # Skill definition for AI coding assistants
         └── references/
             ├── variant-standardized-by-COT.md     # COT extraction prompt
-            └── variant-standardized-by-varsem.md  # Varsem execution prompt
+            └── variant-standardized-by-VarResolver.md  # VarResolver execution prompt
 ```
