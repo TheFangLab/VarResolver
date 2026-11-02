@@ -93,14 +93,15 @@ python run_VarResolver.py --model DeepSeek --mode single --input "BRCA1 c.123C>T
 
 Single mode emits the same three-file A/B/C contract as batch mode. Its
 `index` is always `1` (one source text), while `var_index` is sequential for
-each extracted variant.
+each extracted variant. Both modes share the retry loop described in
+*Automatic Retry (Both Modes)*.
 
 For DeepSeek, both modes use `deepseek-v4-flash` with thinking enabled by
 default. The shared request options are:
 
 - `--deepseek_model`: model ID; default `deepseek-v4-flash`
 - `--thinking` / `--no-thinking`: enable or disable thinking; default enabled
-- `--temperature`: default `0.01`
+- `--temperature`: default `0.01` (baseline for the first attempt; retries raise it, see *Automatic Retry*)
 - `--max_tokens`: default `10000`
 - `--reasoning_effort {low,medium,high}`: optional override; omitted by default
 - `--max_workers`: batch concurrency; default `24`
@@ -120,6 +121,34 @@ Batch output keeps the three stages separate and linked by a unique `var_index`:
 - A.json: flattened LLM variants, with 1-based `var_index` and zero-based, half-open source-text offsets `abstract_start` / `abstract_end`.
 - B.csv: local normalization results with columns `var_index`, `index`, `Gene Symbol`, `Variant Description`, `Transcript`, `Chromosome`, `Start`, `End`, `Variant`, `Reference`, `Alternate`, `Protein`, `Strand`, `abstract_start`, `abstract_end`.
 - C.json (`*_merged.json`): A.json with standardization rows merged by `var_index`. Protein-HGVS and VarLingua records always include a top-level `cDNA` value (empty if not normalizable); each standardized result also includes its normalized `cDNA` value.
+
+### Automatic Retry (Both Modes)
+
+Single and batch runs are wrapped by one retry loop in `run_VarResolver.py`.
+After every attempt the launcher inspects the produced `B.csv`: if it contains
+zero standardized variant rows (or the file is missing), the whole pipeline is
+run again with a higher temperature.
+
+| Attempt | Temperature | Stop condition |
+|---------|-------------|----------------|
+| 1 (initial) | `--temperature` (default `0.01`) | B.csv has ≥1 data row |
+| 2 (retry 1) | `max(--temperature, 0.2)` | B.csv has ≥1 data row |
+| 3 (retry 2) | `max(--temperature, 0.3)` | B.csv has ≥1 data row |
+| 4 (retry 3) | `max(--temperature, 0.4)` | B.csv has ≥1 data row |
+
+- **1 initial attempt plus at most 3 retries** (4 runs in total). The schedule is
+  the `RETRY_TEMPERATURES` tuple in `run_VarResolver.py`, and `MAX_ATTEMPTS` is
+  derived from its length, so adding a value adds a retry.
+- The first attempt whose `B.csv` contains a standardized variant is adopted;
+  its artifacts are copied to `--output` so callers always read a single result set.
+- If all 4 runs still yield nothing, the last attempt is copied out and the
+  run finishes with a `Loop exhausted` message instead of failing.
+- Every attempt keeps its raw artifacts in `--output/_attempt_N/` (1–4) for inspection.
+
+Because retries only change sampling temperature, an input that genuinely
+contains no variant will consume all 4 runs. Calling
+`src/batch_run_VarResolver_tool.py` directly bypasses this loop; the retry
+behaviour is only available through `run_VarResolver.py`.
 
 ### Output Format
 

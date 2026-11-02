@@ -11,9 +11,15 @@ Usage:
 
   # optional --api_key to specify API Key (reads environment variable by default)
   # DeepSeek default base_url=https://api.deepseek.com, can be overridden via --base_url
+
+Both modes are wrapped by a retry loop: if the produced B.csv contains no
+standardized variant row, the run is repeated with a higher temperature, for
+1 initial attempt plus up to 3 retries.  Per-attempt artifacts stay in
+<output>/_attempt_N/ and the adopted attempt is copied to <output>/.
 """
 
 import argparse
+import csv
 import importlib.util
 import json
 import os
@@ -297,13 +303,15 @@ def parse_result_json(answer: str) -> dict:
             pass
     print("Error: no valid JSON found in LLM answer")
     print(f"--- Answer preview ---\n{answer[:500]}\n---")
-    sys.exit(1)
+    # Return an empty payload so the retry loop can treat this attempt as
+    # "no variant extracted" instead of aborting the whole process.
+    return {}
 
 
 # ──────────────────── Batch Mode ────────────────────
 
 
-def batch_mode(args):
+def batch_mode(args, output_dir=None):
     mod, cfg = import_model_module(args.model)
     api_key = get_api_key(args.model, args.api_key)
     reasoner = create_reasoner(mod, cfg, api_key, args.base_url)
@@ -342,29 +350,31 @@ def batch_mode(args):
         os.chdir(original_cwd)
 
     # Copy results to output directory
-    output_dir = os.path.abspath(args.output)
+    output_dir = os.path.abspath(output_dir or args.output)
     os.makedirs(output_dir, exist_ok=True)
     model_output = os.path.join(model_dir, "output")
+    copied = []
     if os.path.isdir(model_output):
-        count = 0
         for fname in os.listdir(model_output):
             src = os.path.join(model_output, fname)
             # Copy only artifacts produced by this invocation (A.json, B.csv,
             # and C_merged.json), rather than stale files from earlier runs.
             if os.path.isfile(src) and os.path.getmtime(src) >= batch_started_at - 1:
-                shutil.copy2(src, os.path.join(output_dir, fname))
-                count += 1
-        print(f"Copied {count} result file(s) to: {output_dir}")
+                dst = os.path.join(output_dir, fname)
+                shutil.copy2(src, dst)
+                copied.append(dst)
+        print(f"Copied {len(copied)} result file(s) to: {output_dir}")
     else:
         print(f"Warning: no output directory found at: {model_output}")
 
     print("=== Batch mode completed ===")
+    return collect_artifacts(copied)
 
 
 # ──────────────────── Single Mode ────────────────────
 
 
-def single_mode(args):
+def single_mode(args, output_dir=None):
     mod, cfg = import_model_module(args.model)
     api_key = get_api_key(args.model, args.api_key)
     reasoner = create_reasoner(mod, cfg, api_key, args.base_url)
@@ -394,8 +404,8 @@ def single_mode(args):
     parsed = parse_result_json(answer)
     variants = parsed.get("standardized_variants", [])
     if not isinstance(variants, list):
-        print("Error: standardized_variants must be an array")
-        sys.exit(1)
+        print("Warning: standardized_variants is not an array, treating as empty")
+        variants = []
     print(f"Extracted {len(variants)} variant(s)")
 
     # Construct the same A.json contract used by batch mode.  ``index`` is
@@ -419,7 +429,7 @@ def single_mode(args):
 
     # Prepare A/B/C output paths.  The batch standardizer creates B.csv and
     # C.json from this A.json, so both modes share one schema and merge logic.
-    output_dir = os.path.abspath(args.output)
+    output_dir = os.path.abspath(output_dir or args.output)
     os.makedirs(output_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     json_name = f"single_results_{timestamp}.json"
@@ -458,13 +468,86 @@ def single_mode(args):
     stdout, _ = proc.communicate()
     if stdout:
         print(stdout)
+    merged_path = csv_path.replace(".csv", "_merged.json")
     if proc.returncode != 0:
         print(f"Warning: standardization tool exited with code {proc.returncode}")
     else:
         print(f"B.csv saved: {csv_path}")
-        print(f"C.json saved: {csv_path.replace('.csv', '_merged.json')}")
+        print(f"C.json saved: {merged_path}")
 
     print("=== Single mode completed ===")
+    return collect_artifacts([json_path, csv_path, merged_path])
+
+
+# ──────────────────── Retry Loop ────────────────────
+
+# Attempt 1 uses --temperature; the three retries raise it while staying mild.
+RETRY_TEMPERATURES = (0.01, 0.2, 0.3, 0.4)
+MAX_ATTEMPTS = len(RETRY_TEMPERATURES)
+
+
+def collect_artifacts(paths):
+    """Pick the B.csv and the merged C.json from one attempt's artifacts."""
+    existing = [p for p in paths if p and os.path.isfile(p)]
+    csvs = [p for p in existing if p.lower().endswith(".csv")]
+    merges = [p for p in existing if p.lower().endswith("_merged.json")]
+    return {
+        "csv": max(csvs, key=os.path.getmtime) if csvs else None,
+        "merged": max(merges, key=os.path.getmtime) if merges else None,
+        "files": existing,
+    }
+
+
+def count_variant_rows(csv_path):
+    """Count standardized variant rows in B.csv (0 also covers a missing file)."""
+    if not csv_path or not os.path.exists(csv_path):
+        return 0
+    with open(csv_path, "r", encoding="utf-8", newline="") as f:
+        rows = [row for row in csv.reader(f) if any(cell.strip() for cell in row)]
+    return max(len(rows) - 1, 0)
+
+
+def promote_attempt(attempt_dir, output_dir):
+    """Copy the adopted attempt's artifacts into the user-facing output directory."""
+    for fname in os.listdir(attempt_dir):
+        src = os.path.join(attempt_dir, fname)
+        if os.path.isfile(src):
+            shutil.copy2(src, os.path.join(output_dir, fname))
+
+
+def run_with_retry(args):
+    """Run the pipeline until B.csv has at least one variant, at most MAX_ATTEMPTS times."""
+    output_dir = os.path.abspath(args.output)
+    os.makedirs(output_dir, exist_ok=True)
+    base_temperature = args.temperature
+    history = []
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        # Each retry raises temperature so the LLM does not repeat the same
+        # empty extraction under near-deterministic sampling.
+        args.temperature = max(base_temperature, RETRY_TEMPERATURES[attempt - 1])
+        attempt_dir = os.path.join(output_dir, f"_attempt_{attempt}")
+        os.makedirs(attempt_dir, exist_ok=True)
+        print(f"\n=== Attempt {attempt}/{MAX_ATTEMPTS} (temperature={args.temperature}) ===")
+
+        if args.mode == "batch":
+            result = batch_mode(args, attempt_dir)
+        else:
+            result = single_mode(args, attempt_dir)
+
+        rows = count_variant_rows(result.get("csv"))
+        history.append((attempt, attempt_dir, rows))
+        print(f"Attempt {attempt}: {rows} standardized variant row(s)")
+
+        if rows > 0:
+            promote_attempt(attempt_dir, output_dir)
+            print(f"=== Loop stop: adopted attempt {attempt}, results in {output_dir} ===")
+            return
+
+    # Nothing standardized after MAX_ATTEMPTS: still expose the last attempt as
+    # the frontend's result, alongside the per-attempt folders for inspection.
+    promote_attempt(history[-1][1], output_dir)
+    print(f"=== Loop exhausted after {MAX_ATTEMPTS} attempts: no standardized variant ===")
 
 
 # ──────────────────── Main Entry ────────────────────
@@ -552,10 +635,7 @@ def main():
 
     args = parser.parse_args()
 
-    if args.mode == "batch":
-        batch_mode(args)
-    else:
-        single_mode(args)
+    run_with_retry(args)
 
 
 if __name__ == "__main__":
