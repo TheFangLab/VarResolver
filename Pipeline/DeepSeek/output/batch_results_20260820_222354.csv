@@ -1,9 +1,0 @@
-var_index,index,Gene Symbol,Variant Description,Transcript,Chromosome,Start,End,Variant,Reference,Alternate,Protein,Ref_Seq,Strand,input_description
-1,1,SNCA,p.Glu46Lys,NM_000345.4,4,89828170,89828170,c.136G>A,C,T,Glu46Lys,\,-,E46K-SNCA mutation
-1,1,SNCA,p.Glu46Lys,NM_001146054.2,4,89828170,89828170,c.136G>A,C,T,Glu46Lys,\,-,E46K-SNCA mutation
-1,1,SNCA,p.Glu46Lys,NM_001146055.2,4,89828170,89828170,c.136G>A,C,T,Glu46Lys,\,-,E46K-SNCA mutation
-1,1,SNCA,p.Glu46Lys,NM_001375285.1,4,89828170,89828170,c.136G>A,C,T,Glu46Lys,\,-,E46K-SNCA mutation
-1,1,SNCA,p.Glu46Lys,NM_001375286.1,4,89828170,89828170,c.136G>A,C,T,Glu46Lys,\,-,E46K-SNCA mutation
-1,1,SNCA,p.Glu46Lys,NM_001375287.1,4,89828170,89828170,c.136G>A,C,T,Glu46Lys,\,-,E46K-SNCA mutation
-1,1,SNCA,p.Glu46Lys,NM_001375288.1,4,89828170,89828170,c.136G>A,C,T,Glu46Lys,\,-,E46K-SNCA mutation
-1,1,SNCA,p.Glu46Lys,NM_007308.3,4,89828170,89828170,c.136G>A,C,T,Glu46Lys,\,-,E46K-SNCA mutation

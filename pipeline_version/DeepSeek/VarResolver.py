@@ -1,3 +1,4 @@
+from openai import OpenAI
 import sys
 from typing import Optional, Generator, List, Dict, Any
 import time
@@ -10,214 +11,177 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import queue
 import subprocess
 import re
-import re
+
 
 # ----------------------------- Core classes (unchanged) --------------------------------
-from google import genai
-from google.genai import types
-
-
-class GeminiReasoner:
-    def __init__(self, api_key: str, base_url: Optional[str] = None):
-        """
-        base_url is kept for interface compatibility, but is not required
-        for the standard Gemini client.
-        """
-        if base_url:
-            self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(base_url=base_url))
-        else:
-            self.client = genai.Client(api_key=api_key)
-
+class DeepSeekReasoner:
+    def __init__(self, api_key: str, base_url: str = "https://api.deepseek.com"):
+        self.client = OpenAI(api_key=api_key, base_url=base_url)
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
+        self.is_openrouter = "openrouter" in (base_url or "").lower()
 
     def count_tokens(self, text: str) -> int:
         if not text:
             return 0
         return len(self.tokenizer.encode(text))
 
-    def _build_full_content(self, prompt: str, system_prompt: Optional[str] = None) -> str:
+    def ask_with_reasoning(self,
+                           prompt: str,
+                           system_prompt: Optional[str] = None,
+                           model: str = "deepseek-v4-flash",
+                           temperature: float = 0.01,
+                           max_tokens: int = 10000,
+                           stream: bool = True,
+                           silent: bool = True,
+                           thinking: bool = True,
+                           reasoning_effort: Optional[str] = None) -> dict:
+        messages = []
         if system_prompt:
-            return f"{system_prompt}\n\n{prompt}"
-        return prompt
-
-    def ask_with_reasoning(
-        self,
-        prompt: str,
-        system_prompt: Optional[str] = None,
-        model: str = "gemma-4-31b-it",
-        temperature: float = 0.3,
-        max_tokens: int = 10000,
-        stream: bool = True,
-        silent: bool = True,
-    ) -> dict:
-        full_content = self._build_full_content(prompt, system_prompt)
-
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
         input_tokens = self.count_tokens(prompt)
         if system_prompt:
             input_tokens += self.count_tokens(system_prompt)
 
         try:
             if stream:
-                return self._stream_reasoning(
-                    full_content=full_content,
-                    model=model,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    input_tokens=input_tokens,
-                    silent=silent,
-                )
+                result = self._stream_reasoning(messages, model, temperature, max_tokens, input_tokens, silent, thinking, reasoning_effort)
+                # Some providers ignore delta content when reasoning is enabled and
+                # only fill message.content in a non-streaming response; retry once
+                # without streaming before declaring the answer empty.
+                if not result.get("answer"):
+                    fallback = self._non_stream_reasoning(messages, model, temperature, max_tokens, input_tokens, thinking, reasoning_effort)
+                    fallback["stream_fallback"] = True
+                    fallback["stream_finish_reason"] = result.get("finish_reason")
+                    return fallback
+                return result
             else:
-                return self._non_stream_reasoning(
-                    full_content=full_content,
-                    model=model,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    input_tokens=input_tokens,
-                )
+                return self._non_stream_reasoning(messages, model, temperature, max_tokens, input_tokens, thinking, reasoning_effort)
         except Exception as e:
-            return {
-                "error": str(e),
-                "reasoning": "",
-                "answer": "",
-                "input_tokens": input_tokens,
-                "output_tokens": 0,
-                "reasoning_tokens": 0,
-                "answer_tokens": 0,
-            }
+            return {"error": str(e), "reasoning": "", "answer": "",
+                    "input_tokens": input_tokens, "output_tokens": 0,
+                    "reasoning_tokens": 0, "answer_tokens": 0}
 
-    def _stream_reasoning(
-        self,
-        full_content: str,
-        model: str,
-        temperature: float,
-        max_tokens: int,
-        input_tokens: int,
-        silent: bool,
-    ) -> Dict[str, Any]:
-        response_stream = self.client.models.generate_content_stream(
-            model=model,
-            contents=full_content,
-            config=types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(
-                    thinking_level="high",
-                    include_thoughts=True,
-                ),
-                max_output_tokens=max_tokens,
-                temperature=temperature,
-            ),
+    def _apply_thinking_options(self, request, model, thinking, reasoning_effort):
+        """Map the CLI thinking switch onto each provider's own parameter."""
+        if self.is_openrouter:
+            reasoning = {"enabled": bool(thinking)}
+            if thinking and reasoning_effort:
+                reasoning["effort"] = reasoning_effort
+            request["extra_body"] = {"reasoning": reasoning}
+        elif "deepseek" in model.lower():
+            extra = {}
+            if thinking:
+                extra["thinking"] = {"type": "enabled"}
+                if reasoning_effort:
+                    extra["reasoning_effort"] = reasoning_effort
+            if extra:
+                request["extra_body"] = extra
+
+    @staticmethod
+    def _extract_reasoning(source):
+        """Collect reasoning text from all known provider shapes."""
+        piece = getattr(source, "reasoning_content", None) or getattr(source, "reasoning", None)
+        if piece:
+            return piece
+        details = getattr(source, "reasoning_details", None)
+        if details:
+            parts = []
+            for item in details:
+                if isinstance(item, dict):
+                    parts.append(item.get("text") or item.get("content") or "")
+            return "".join(parts)
+        return ""
+
+    def _stream_reasoning(self, messages, model, temperature, max_tokens, input_tokens, silent, thinking, reasoning_effort):
+        request = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if self.is_openrouter:
+            request["stream_options"] = {"include_usage": True}
+        self._apply_thinking_options(request, model, thinking, reasoning_effort)
+        response = self.client.chat.completions.create(
+            **request
         )
-
         reasoning_content = ""
         final_answer = ""
-
+        finish_reason = None
+        provider_usage = None
         if not silent:
             print("\n🤔 Reasoning process:", flush=True)
             print("-" * 40)
-
-        in_thought = False
-
-        for chunk in response_stream:
-            if not getattr(chunk, "candidates", None):
+        for chunk in response:
+            error_payload = getattr(chunk, "error", None)
+            if error_payload:
+                raise RuntimeError(f"provider stream error: {error_payload}")
+            provider_usage = getattr(chunk, "usage", None) or provider_usage
+            if not getattr(chunk, "choices", None):
                 continue
-
-            candidate = chunk.candidates[0]
-            content = getattr(candidate, "content", None)
-            if not content or not getattr(content, "parts", None):
-                continue
-
-            for part in content.parts:
-                text = getattr(part, "text", None)
-                if not text:
-                    continue
-
-                is_thought = bool(getattr(part, "thought", False))
-
-                if is_thought:
-                    reasoning_content += text
-                    if not silent:
-                        if not in_thought:
-                            print("\n[Thinking]\n", end="")
-                            in_thought = True
-                        print(text, end="", flush=True)
-                else:
-                    final_answer += text
-                    if not silent:
-                        if in_thought:
-                            print("\n\n[Answer]\n", end="")
-                            in_thought = False
-                        print(text, end="", flush=True)
-
+            finish_reason = chunk.choices[0].finish_reason or finish_reason
+            delta = chunk.choices[0].delta
+            reasoning_piece = self._extract_reasoning(delta)
+            if reasoning_piece:
+                reasoning_content += reasoning_piece
+                if not silent:
+                    print(reasoning_piece, end="", flush=True)
+            elif delta.content:
+                final_answer += delta.content
         if not silent:
             print("\n" + "-" * 40)
-
+            print("\n✨ Final answer:", flush=True)
+            print(final_answer)
         reasoning_tokens = self.count_tokens(reasoning_content)
         answer_tokens = self.count_tokens(final_answer)
         output_tokens = reasoning_tokens + answer_tokens
-
         return {
             "reasoning": reasoning_content,
             "answer": final_answer,
             "full_response": reasoning_content + final_answer,
             "timestamp": datetime.now().isoformat(),
+            "finish_reason": finish_reason,
+            "provider_usage": provider_usage,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "reasoning_tokens": reasoning_tokens,
             "answer_tokens": answer_tokens,
-            "total_tokens": input_tokens + output_tokens,
+            "total_tokens": input_tokens + output_tokens
         }
 
-    def _non_stream_reasoning(
-        self,
-        full_content: str,
-        model: str,
-        temperature: float,
-        max_tokens: int,
-        input_tokens: int,
-    ) -> Dict[str, Any]:
-        response = self.client.models.generate_content(
-            model=model,
-            contents=full_content,
-            config=types.GenerateContentConfig(
-                thinking_config=types.ThinkingConfig(
-                    thinking_level="high",
-                    include_thoughts=True,
-                ),
-                max_output_tokens=max_tokens,
-                temperature=temperature,
-            ),
+    def _non_stream_reasoning(self, messages, model, temperature, max_tokens, input_tokens, thinking, reasoning_effort):
+        request = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        self._apply_thinking_options(request, model, thinking, reasoning_effort)
+        response = self.client.chat.completions.create(
+            **request
         )
-
-        reasoning_content = ""
         final_answer = ""
-
-        if getattr(response, "candidates", None):
-            candidate = response.candidates[0]
-            content = getattr(candidate, "content", None)
-            if content and getattr(content, "parts", None):
-                for part in content.parts:
-                    text = getattr(part, "text", None)
-                    if not text:
-                        continue
-
-                    if getattr(part, "thought", False):
-                        reasoning_content += text
-                    else:
-                        final_answer += text
-
+        reasoning_content = self._extract_reasoning(response.choices[0].message)
+        if response.choices[0].message.content:
+            final_answer = response.choices[0].message.content
         reasoning_tokens = self.count_tokens(reasoning_content)
         answer_tokens = self.count_tokens(final_answer)
         output_tokens = reasoning_tokens + answer_tokens
-
         return {
             "reasoning": reasoning_content,
             "answer": final_answer,
             "full_response": reasoning_content + final_answer,
             "timestamp": datetime.now().isoformat(),
+            "finish_reason": response.choices[0].finish_reason,
+            "provider_usage": getattr(response, "usage", None),
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "reasoning_tokens": reasoning_tokens,
             "answer_tokens": answer_tokens,
-            "total_tokens": input_tokens + output_tokens,
+            "total_tokens": input_tokens + output_tokens
         }
 
 class ProgressDisplay:
@@ -278,15 +242,22 @@ class ProgressDisplay:
 
 
 def find_abstract_span(text: str, variant: dict):
+    """Return a zero-based, half-open mention span, or ``(None, None)``."""
     if not isinstance(text, str) or not isinstance(variant, dict):
         return None, None
     candidates = []
-    for field in ("input_description", "Proteinvariant_HGVS_standardized_form",
-                  "cDNA_HGVS_standardized_form", "gDNA_standardized_form",
-                  "mDNA_HGVS_standardized_form"):
+    for field in (
+        "input_description", "Proteinvariant_HGVS_standardized_form",
+        "cDNA_HGVS_standardized_form", "gDNA_standardized_form",
+        "mDNA_HGVS_standardized_form",
+    ):
         value = variant.get(field)
         if isinstance(value, str) and value.strip() and value.strip() not in candidates:
             candidates.append(value.strip())
+    # LLM descriptions may include a shared list label (for example
+    # ``promoter -286 G-->A``) that occurs only once before a comma-separated
+    # list in the source abstract.  Also search its self-contained nucleotide
+    # token so that the source mention can still be located precisely.
     for candidate in list(candidates):
         for fragment in re.findall(
             r"(?<![A-Za-z0-9])(?:[+-]?\d+\s*[ACGT]\s*(?:--?>|>|/)\s*[ACGT])",
@@ -297,18 +268,50 @@ def find_abstract_span(text: str, variant: dict):
                 candidates.append(fragment)
     candidates.sort(key=len, reverse=True)
     for candidate in candidates:
-        match = re.search(re.sub(r"\\s+", r"\\s+", re.escape(candidate)), text, re.IGNORECASE)
+        pattern = re.sub(r"\\s+", r"\\s+", re.escape(candidate))
+        match = re.search(pattern, text, flags=re.IGNORECASE)
         if match:
             return match.start(), match.end()
-    compact = lambda value: [(char.lower(), pos) for pos, char in enumerate(value) if char.isalnum()]
+
+    def compact(value):
+        return [(char.lower(), pos) for pos, char in enumerate(value) if char.isalnum()]
+
     compact_text = compact(text)
     compact_text_string = "".join(char for char, _ in compact_text)
     for candidate in candidates:
         compact_candidate = "".join(char for char, _ in compact(candidate))
-        match = re.search(re.escape(compact_candidate), compact_text_string) if compact_candidate else None
+        if not compact_candidate:
+            continue
+        match = re.search(re.escape(compact_candidate), compact_text_string)
         if match:
             return compact_text[match.start()][1], compact_text[match.end() - 1][1] + 1
     return None, None
+
+def parse_json_answer(answer: str):
+    """Recover a JSON object from model output that may contain markdown fences
+    or surrounding prose. Returns None when no valid JSON object is found."""
+    text = (answer or "").strip()
+    if not text:
+        return None
+    candidates = []
+    if text.startswith("```") or "```" in text:
+        cleaned = "\n".join(
+            line for line in text.splitlines() if not line.strip().startswith("```")
+        ).strip()
+        candidates.append(cleaned)
+    candidates.append(text)
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(text[start:end + 1])
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
 
 def save_results_to_json(results, output_path):
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -316,8 +319,20 @@ def save_results_to_json(results, output_path):
         json.dump(results, f, ensure_ascii=False, indent=2, default=str)
     return output_path
 
+def calculate_cost(input_tokens: int, output_tokens: int, model: str = "deepseek-v4-flash") -> float:
+    pricing = {
+        "deepseek-reasoner": {"input": 0.14, "output": 0.28},
+        "deepseek-chat": {"input": 0.14, "output": 0.28},
+        "deepseek-v4-flash": {"input": 0.0, "output": 0.0},
+    }
+    # Pricing for third-party/preview aliases can differ by account; report
+    # zero rather than silently applying an unrelated legacy price.
+    model_key = model if model in pricing else "deepseek-v4-flash"
+    input_cost = (input_tokens / 1_000_000) * pricing[model_key]["input"]
+    output_cost = (output_tokens / 1_000_000) * pricing[model_key]["output"]
+    return round(input_cost + output_cost, 6)
 
-def process_single_item(item_info, reasoner, prompt_rule, model, progress_display):
+def process_single_item(item_info, reasoner, prompt_rule, model, progress_display, request_options=None):
     """
     Process a single item and return:
     - index (int)
@@ -329,40 +344,66 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
     try:
         prompt = prompt_rule + text
         start_time = time.time()
-        result = reasoner.ask_with_reasoning(prompt=prompt, model=model, stream=True, silent=True)
+        result = reasoner.ask_with_reasoning(
+            prompt=prompt, model=model, stream=True, silent=True,
+            **(request_options or {}),
+        )
         elapsed = time.time() - start_time
 
         # Extract standardized_variants from answer
         answer = result.get("answer", "")
-
-        match = re.search(r'\{.*\}', answer, re.DOTALL)
-        if not match:
-            raise ValueError("No JSON found in model output")
-
         variant_list = []
-        if answer:
+        parse_error = None
+        if not answer:
+            # Reasoning models can burn the whole max_tokens budget on reasoning,
+            # leaving an empty answer; treat that as a failure so retries and
+            # success statistics stay honest.
+            usage = result.get("provider_usage")
+            completion_tokens = getattr(usage, "completion_tokens", None) if usage else None
+            fallback_note = ""
+            if result.get("stream_fallback"):
+                fallback_note = (
+                    f", stream_fallback=True, stream_finish_reason={result.get('stream_finish_reason')}"
+                )
+            parse_error = (
+                "empty answer (finish_reason="
+                f"{result.get('finish_reason')}; reasoning_tokens={result.get('reasoning_tokens', 0)}, "
+                f"answer_tokens={result.get('answer_tokens', 0)}, "
+                f"provider_completion_tokens={completion_tokens}{fallback_note})"
+            )
+        else:
             try:
-                answer_json = json.loads(match.group(0))
-                variants = answer_json.get("standardized_variants", [])
-                if isinstance(variants, list):
-                    # Flatten: each variant gets its own dict with index added
-                    for v in variants:
-                        flat_variant = v.copy()
-                        flat_variant["index"] = idx
-                        flat_variant["abstract_start"], flat_variant["abstract_end"] = find_abstract_span(text, flat_variant)
-                        variant_list.append(flat_variant)
+                answer_json = parse_json_answer(answer)
+                if answer_json is None:
+                    parse_error = f"answer is not valid JSON: {answer[:120]!r}"
+                elif "standardized_variants" not in answer_json:
+                    parse_error = (
+                        "missing standardized_variants "
+                        f"(top-level keys: {sorted(answer_json.keys())})"
+                    )
                 else:
-                    variant_list = []
-            except json.JSONDecodeError:
-                variant_list = []
+                    variants = answer_json["standardized_variants"]
+                    if isinstance(variants, list):
+                        variant_list = []
+                        # Flatten: each variant gets its own dict with index added
+                        for v in variants:
+                            flat_variant = v.copy()
+                            flat_variant["index"] = idx
+                            flat_variant["abstract_start"], flat_variant["abstract_end"] = find_abstract_span(text, flat_variant)
+                            variant_list.append(flat_variant)
+                    else:
+                        parse_error = "standardized_variants is not an array"
+            except Exception as exc:
+                parse_error = f"answer is not valid JSON: {exc}"
 
+        cost = calculate_cost(result.get("input_tokens", 0), result.get("output_tokens", 0), model)
 
         # Return structure for statistics (still needed for progress)
         current_result = {
             "index": idx,
             "_batch_order": item_order,
             "variants": variant_list,      # flattened list of variant objects
-            "error": None,
+            "error": parse_error,
             "processing_time_seconds": round(elapsed, 6),
             "timestamp": datetime.now().isoformat(),
             "input_tokens": result.get("input_tokens", 0),
@@ -370,8 +411,12 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
             "reasoning_tokens": result.get("reasoning_tokens", 0),
             "answer_tokens": result.get("answer_tokens", 0),
             "total_tokens": result.get("total_tokens", 0),
+            "estimated_cost_usd": round(cost, 6)
         }
-        progress_display.update(completed=1)
+        if parse_error:
+            progress_display.update(failed=1)
+        else:
+            progress_display.update(completed=1)
         return current_result
 
     except Exception as e:
@@ -388,12 +433,18 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
         return error_result
 
 
-def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: str,
-                  model: str, max_workers: int = 24, save_interval: int = 1000):
+def batch_process(json_file_path: str, reasoner: DeepSeekReasoner, prompt_rule: str,
+                  model: str, max_workers: int = 24, save_interval: int = 1000,
+                  request_interval: float = 3.0,
+                  request_options: Optional[dict] = None):
     """
     Batch process a JSON file (format: [{"index": ..., "text": ...}]).
     Saves checkpoints (full details) and a final flattened JSON array where each object
     contains 'index' plus all fields from standardized_variants.
+
+    ``request_interval`` is the delay (seconds, 0 = fire at once) between launching
+    concurrent requests: workers stay parallel, but starts are spread out so the API
+    does not receive a burst.
     """
     try:
         with open(json_file_path, 'r', encoding='utf-8') as f:
@@ -415,9 +466,11 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
         return
 
     total_tasks = len(items)
+    interval = max(0.0, float(request_interval or 0))
     print(f"🎯 Starting batch processing of {total_tasks} items...")
     print(f"⚙️  Using {max_workers} threads for parallel processing")
     print(f"🤖 Using model: {model}")
+    print(f"⏱️  Request launch interval: {interval}s (0 = fire at once)")
     print()
 
     progress = ProgressDisplay(total_tasks=total_tasks)
@@ -432,21 +485,44 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
     checkpoint_counter = 1
     os.makedirs("./output", exist_ok=True)
 
-    def update_running_tasks(futures):
+    # Count only tasks that are actually inside process_single_item, not every
+    # submitted-but-unfinished future (otherwise workers=2 shows "Running: 22").
+    running_state = {"count": 0}
+    running_lock = threading.Lock()
+
+    def tracked_process(item):
+        with running_lock:
+            running_state["count"] += 1
+        try:
+            return process_single_item(item, reasoner, prompt_rule, model, progress, request_options)
+        finally:
+            with running_lock:
+                running_state["count"] -= 1
+
+    def update_running_tasks():
         while True:
-            running = len([f for f in futures if not f.done()])
+            with running_lock:
+                running = running_state["count"]
             progress.update(running=running)
             time.sleep(0.5)
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_item = {executor.submit(process_single_item, item, reasoner, prompt_rule, model, progress): item for item in items}
-        running_thread = threading.Thread(target=update_running_tasks, args=(future_to_item,), daemon=True)
+        # Submit one request every ``interval`` seconds: tasks still run in
+        # parallel, but the API sees a rolling stream instead of a burst.
+        future_to_item = {}
+        running_thread = threading.Thread(target=update_running_tasks, daemon=True)
         running_thread.start()
+        for position, item in enumerate(items):
+            if position and interval > 0:
+                time.sleep(interval)
+            future_to_item[executor.submit(tracked_process, item)] = item
 
         for future in as_completed(future_to_item):
             try:
                 result = future.result()
                 all_results.append(result)
+                if result.get("error"):
+                    print(f"❌ Item {result.get('index')} failed: {result['error']}")
 
                 # Accumulate statistics
                 if not result.get("error"):
@@ -560,7 +636,7 @@ def batch_process(json_file_path: str, reasoner: GeminiReasoner, prompt_rule: st
         print(stdout)
 
 # ----------------------------- Single processing function --------------------------------
-def single_process(reasoner: GeminiReasoner, prompt_rule: str, model: str):
+def single_process(reasoner: DeepSeekReasoner, prompt_rule: str, model: str):
     """Real-time single processing with JSON validation and optional VarResolver standardization"""
     print("\n📝 Entering single processing mode (type 'exit' or 'quit' to return to menu)")
     while True:
@@ -588,19 +664,17 @@ def single_process(reasoner: GeminiReasoner, prompt_rule: str, model: str):
                 print("📊 Statistics:")
                 print(f"  - Input tokens: {result.get('input_tokens', 0)}")
                 print(f"  - Output tokens: {result.get('output_tokens', 0)}")
+                cost = calculate_cost(result.get('input_tokens', 0), result.get('output_tokens', 0), model)
+                print(f"  - Estimated cost: ${cost}")
 
                 # Extract answer and try to parse JSON
                 answer = result.get("answer", "")
-
-                match = re.search(r'\{.*\}', answer, re.DOTALL)
-                if not match:
-                    raise ValueError("No JSON found in model output")
                 if not answer:
                     print("⚠️ No answer content to process.")
                     continue
 
                 try:
-                    answer_json = json.loads(match.group(0))
+                    answer_json = json.loads(answer)
                     variants = answer_json.get("standardized_variants", [])
                     if not variants:
                         print("⚠️ No 'standardized_variants' field found or it is empty.")
@@ -673,19 +747,19 @@ def single_process(reasoner: GeminiReasoner, prompt_rule: str, model: str):
 # ----------------------------- Main function with mode selection --------------------------------
 def get_api_key():
     """Get API key: first from environment variable, else manual input"""
-    key = os.getenv("GEMINI_API_KEY")
+    key = os.getenv("DEEPSEEK_API_KEY")
     if key:
         return key
-    print("Environment variable GEMINI_API_KEY not set")
-    key = input("Please enter your GEMINI API key: ").strip()
+    print("Environment variable DEEPSEEK_API_KEY not set")
+    key = input("Please enter your DeepSeek API key: ").strip()
     if not key:
         print("❌ API key cannot be empty. Exiting.")
         sys.exit(1)
     return key
 
 def main():
-    max_workers = 1
-    model = "gemini-3.1-pro-preview" ###gemma-4-31B-it
+    max_workers = 2
+
     # Check dependencies
     try:
         import tiktoken
@@ -695,11 +769,13 @@ def main():
         sys.exit(1)
 
     print("=" * 60)
-    print("🚀 GEMINI Reasoning Tool")
+    print("🚀 DeepSeek Reasoning Tool")
     print("=" * 60)
 
     # Get API key
     api_key = get_api_key()
+    base_url = "https://api.deepseek.com"
+    model = "deepseek-v4-flash"
     save_interval = 1000
 
     # Prompt rule (modify as needed)
@@ -715,7 +791,7 @@ def main():
   - deletion: del_ATG / del_UNK
   - insertion: ins_AT / ins_UNK
   - delins: delins_GG>AA
-  - tandem repeat(Prioritize using HGVS for this type as RULE: Tandem Repeats; just convert to VarLingua only when absolutely necessary.): TR_CAG3>4 (Applies when the number of repeats of a sequence unit is ≥2 and changes; 'CAG' is the repeated unit, '3>4' indicates the repeat count changes from 3 to 4.) --> Usually, apply tandem repeats when the original text contains keywords like "repeat".
+  - tandem repeat(Prioritize using HGVS for this type as RULE: Tandem Repeats; just convert to VarLingua only when absolutely necessary.): TR_CAG3>4 (Applies when the number of repeats of a sequence unit is ≥ 2 and changes; 'CAG' is the repeated unit, '3>4' indicates the repeat count changes from 3 to 4.) --> Usually, apply tandem repeats when the original text contains keywords like "repeat".
   - Use UNK for undeterminable sequences.
 
 pos_law:
@@ -883,8 +959,8 @@ Now, please process the following input (you have many steps, execute quickly, e
 
     # Initialize reasoner
     try:
-        reasoner = GeminiReasoner(api_key=api_key)
-        print("✅ Gemini client initialized successfully\n")
+        reasoner = DeepSeekReasoner(api_key=api_key, base_url=base_url)
+        print("✅ DeepSeek client initialized successfully\n")
     except Exception as e:
         print(f"❌ Initialization failed: {e}")
         return

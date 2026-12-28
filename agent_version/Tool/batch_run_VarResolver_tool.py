@@ -390,6 +390,28 @@ def c_to_pos(cds_ranges, CDS_ranges, c_star):
     else:
         return None
 
+# The codon branches below expand a codon range into every codon inside it.
+# A range wider than this cannot describe one locus (e.g. "mutations between
+# codons 136 and 811"), and scanning it costs thousands of lookups, so it is
+# reported as unlocalizable instead.
+MAX_CODON_SCAN = 10
+
+
+def wide_codon_range(data):
+    """Return the VarLingua codon range of a row when it is too wide to scan."""
+    form = data.get("VarLingua_standardized_form")
+    if not isinstance(form, str):
+        return ""
+    slots = form.strip().split("|")
+    if len(slots) < 5 or slots[1].strip().lower() != "codon":
+        return ""
+    match = re.fullmatch(r"(\d+)_(\d+)", slots[2].strip())
+    if not match:
+        return ""
+    first, last = int(match.group(1)), int(match.group(2))
+    return slots[2].strip() if last - first + 1 > MAX_CODON_SCAN else ""
+
+
 def run_normalize_plus(results_list , data):
     gene_symbol = data.get("genesymbol")
 
@@ -651,7 +673,7 @@ def run_normalize_plus(results_list , data):
                                                 if cdna_pos!= None:
                                                     cdna_pos = cdna_pos[0][2]
                                                     cdna_description = "%s%s>%s" % (cdna_pos, ref, allele)
-                                                    print("XXXXX", cdna_description_list, gff_with_cdna_range["TranscriptID"][j], cdna_description)
+                                                    # print("XXXXX", cdna_description_list, gff_with_cdna_range["TranscriptID"][j], cdna_description)
                                                     if cdna_description_list == []:
                                                         cdna_description_list.append(cdna_description)
                                                     else:
@@ -864,7 +886,7 @@ def run_normalize_plus(results_list , data):
                                                                     results_list.append(filtered)  # Append filtered DataFrame to list
                                                             continue
                                         elif anchor == "codon":
-                                            print("XXXX")
+                                            # print("XXXX")
                                             if ">" in change:
                                                 ref_co = change.split(">")[0]
                                                 allele_co = change.split(">")[1]
@@ -1113,7 +1135,7 @@ def run_normalize_plus(results_list , data):
                                                     continue
 
                                     elif anchor == "codon":
-                                        print("XXXX")
+                                        # print("XXXX")
                                         if ">" in change:
                                             ref_co = change.split(">")[0]
                                             allele_co = change.split(">")[1]
@@ -1320,7 +1342,7 @@ def run_normalize_plus(results_list , data):
                                                                     results_list.append(filtered)  # Append filtered DataFrame to list
                                                             continue
                                         elif anchor == "codon":
-                                            print("XXXX")
+                                            # print("XXXX")
                                             if ">" in change:
                                                 ref_co = change.split(">")[0]
                                                 allele_co = change.split(">")[1]
@@ -1569,7 +1591,7 @@ def run_normalize_plus(results_list , data):
                                                     continue
 
                                     elif anchor == "codon":
-                                        print("XXXX")
+                                        # print("XXXX")
                                         if ">" in change:
                                             ref_co = change.split(">")[0]
                                             allele_co = change.split(">")[1]
@@ -1797,7 +1819,7 @@ def run_normalize_plus(results_list , data):
                                                             continue
 
                                             elif anchor == "codon":
-                                                print("XXXX")
+                                                # print("XXXX")
                                                 if ">" in change:
                                                     ref_co = change.split(">")[0]
                                                     allele_co = change.split(">")[1]
@@ -2216,11 +2238,13 @@ def run_normalize_plus(results_list , data):
                                             continue
     else:
         chromosome = data.get("chromosome")
-        cDNA_HGVS_standardized_form = data.get("cDNA_HGVS_standardized_form")
-        Proteinvariant_HGVS_standardized_form = data.get("Proteinvariant_HGVS_standardized_form")
-        mDNA_HGVS_standardized_form = data.get("mDNA_HGVS_standardized_form")
-        gDNA_standardized_form = data.get("gDNA_standardized_form")
-        transcription_id = data.get("transcription_id")
+        # LLM JSON may carry null instead of ""; normalize once here so the
+        # many ``!= ""`` guards below never run ``in`` against None.
+        cDNA_HGVS_standardized_form = data.get("cDNA_HGVS_standardized_form") or ""
+        Proteinvariant_HGVS_standardized_form = data.get("Proteinvariant_HGVS_standardized_form") or ""
+        mDNA_HGVS_standardized_form = data.get("mDNA_HGVS_standardized_form") or ""
+        gDNA_standardized_form = data.get("gDNA_standardized_form") or ""
+        transcription_id = data.get("transcription_id") or ""
         results = None
 
         # Normalize stop codon in 3-letter code: p.Arg45* → p.Arg45Ter, p.Arg45X → p.Arg45Ter
@@ -2379,6 +2403,18 @@ def process_row(i, row_dict):
     var_index = row_dict.get('var_index', index)
 
     results_list = []
+    # A phrase such as "mutations between codons 136 and 811" describes the span
+    # covered by a group of variants, not a single locus.  The codon branches of
+    # run_normalize_plus expand a range into every codon inside it, so such a
+    # range costs thousands of lookups and can never localize.  Bail out before
+    # the scan instead of grinding through it.
+    codon_range = wide_codon_range(row_dict)
+    if codon_range:
+        print(
+            f"Skipping {row_dict.get('genesymbol')}|codon|{codon_range}: range spans "
+            f"more than {MAX_CODON_SCAN} codons and cannot be localized"
+        )
+        return pd.DataFrame()
     results_list = run_normalize_plus(results_list, row_dict)
 
     if results_list:
@@ -2437,6 +2473,12 @@ def merge_standardization_results(json_data, csv_df):
                             'Start', 'End', 'Ref', 'Alt', 'Protein', 'Strand']
                 available_cols = [column for column in std_cols if column in rows.columns]
                 standardized_rows = rows[available_cols].to_dict(orient='records')
+                # pandas turns missing B.csv cells into float NaN, which json.dump
+                # would serialize as the invalid literal ``NaN``.  Use empty strings.
+                for result in standardized_rows:
+                    for field, value in result.items():
+                        if isinstance(value, float) and pd.isna(value):
+                            result[field] = ''
                 # B.csv already exposes the normalized cDNA notation as
                 # ``Variant``.  C.json uses an explicit ``cDNA`` attribute
                 # whenever its source A.json record is protein-HGVS or
@@ -2444,11 +2486,14 @@ def merge_standardization_results(json_data, csv_df):
                 # field.
                 if requires_cdna(obj):
                     cdna_values = group['Variant'].tolist() if 'Variant' in group.columns else []
-                    nonempty_cdna_values = [value for value in cdna_values if value]
+                    nonempty_cdna_values = [
+                        value for value in cdna_values
+                        if isinstance(value, str) and value.strip()
+                    ]
                     if nonempty_cdna_values:
                         obj['cDNA'] = nonempty_cdna_values[0]
                     for result, cdna in zip(standardized_rows, cdna_values):
-                        result['cDNA'] = cdna
+                        result['cDNA'] = cdna if isinstance(cdna, str) else ''
                 obj['standardization'] = standardized_rows
                 break
     return json_data

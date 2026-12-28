@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Reference genome database (downloaded separately, see README)
+hg38_database/
+pipeline_version/hg38_database/
+agent_version/hg38_database/
+
+# Pipeline run artifacts
+pipeline_version/results/
+pipeline_version/*/output/
+pipeline_version/_attempt_*/
+pipeline_version/_repair_*/
+pipeline_version/batch_results_*
+pipeline_version/single_results_*
+pipeline_version/standardized_variants_*
+pipeline_version/repaired_variants_*
+pipeline_version/*_saved_all_rule_engine_input.json
+pipeline_version/src/final_predictions.csv
+agent_version/standardized_variants_*
+agent_version/extracted_variants_*
+
+# Local debug leftovers
+*.log
+.env
+.DS_Store
+Thumbs.db

@@ -15,8 +15,6 @@ from openai import OpenAI
 from datetime import datetime
 from typing import Optional, Dict, Any
 # ----------------------------- Core classes (unchanged) --------------------------------
-from google import genai
-from google.genai import types
 
 
 class OpenAIReasoner:
@@ -304,7 +302,7 @@ def save_results_to_json(results, output_path):
     return output_path
 
 
-def process_single_item(item_info, reasoner, prompt_rule, model, progress_display):
+def process_single_item(item_info, reasoner, prompt_rule, model, progress_display, request_options=None):
     """
     Process a single item and return:
     - index (int)
@@ -316,7 +314,12 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
     try:
         prompt = prompt_rule + text
         start_time = time.time()
-        result = reasoner.ask_with_reasoning(prompt=prompt, model=model, stream=True, silent=True)
+        api_kwargs = {}
+        if request_options and request_options.get("max_tokens"):
+            api_kwargs["max_tokens"] = request_options["max_tokens"]
+        result = reasoner.ask_with_reasoning(
+            prompt=prompt, model=model, stream=True, silent=True, **api_kwargs,
+        )
         elapsed = time.time() - start_time
 
         # Extract standardized_variants from answer
@@ -327,6 +330,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
             raise ValueError("No JSON found in model output")
 
         variant_list = []
+        parse_error = None
         if answer:
             try:
                 answer_json = json.loads(match.group(0))
@@ -340,8 +344,8 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
                         variant_list.append(flat_variant)
                 else:
                     variant_list = []
-            except json.JSONDecodeError:
-                variant_list = []
+            except json.JSONDecodeError as exc:
+                parse_error = f"answer is not valid JSON: {exc}"
 
 
         # Return structure for statistics (still needed for progress)
@@ -349,7 +353,7 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
             "index": idx,
             "_batch_order": item_order,
             "variants": variant_list,      # flattened list of variant objects
-            "error": None,
+            "error": parse_error,
             "processing_time_seconds": round(elapsed, 6),
             "timestamp": datetime.now().isoformat(),
             "input_tokens": result.get("input_tokens", 0),
@@ -358,7 +362,10 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
             "answer_tokens": result.get("answer_tokens", 0),
             "total_tokens": result.get("total_tokens", 0),
         }
-        progress_display.update(completed=1)
+        if parse_error:
+            progress_display.update(failed=1)
+        else:
+            progress_display.update(completed=1)
         return current_result
 
     except Exception as e:
@@ -376,11 +383,15 @@ def process_single_item(item_info, reasoner, prompt_rule, model, progress_displa
 
 
 def batch_process(json_file_path: str, reasoner: OpenAIReasoner, prompt_rule: str,
-                  model: str, max_workers: int = 24, save_interval: int = 1000):
+                  model: str, max_workers: int = 24, save_interval: int = 1000,
+                  request_interval: float = 3.0, request_options: Optional[Dict[str, Any]] = None):
     """
     Batch process a JSON file (format: [{"index": ..., "text": ...}]).
     Saves checkpoints (full details) and a final flattened JSON array where each object
     contains 'index' plus all fields from standardized_variants.
+
+    ``request_interval`` is the delay (seconds, 0 = fire at once) between launching
+    concurrent requests: workers stay parallel, but starts are spread out.
     """
     try:
         with open(json_file_path, 'r', encoding='utf-8') as f:
@@ -405,6 +416,8 @@ def batch_process(json_file_path: str, reasoner: OpenAIReasoner, prompt_rule: st
     print(f"🎯 Starting batch processing of {total_tasks} items...")
     print(f"⚙️  Using {max_workers} threads for parallel processing")
     print(f"🤖 Using model: {model}")
+    interval = max(0.0, float(request_interval or 0))
+    print(f"⏱️  Request launch interval: {interval}s (0 = fire at once)")
     print()
 
     progress = ProgressDisplay(total_tasks=total_tasks)
@@ -419,21 +432,46 @@ def batch_process(json_file_path: str, reasoner: OpenAIReasoner, prompt_rule: st
     checkpoint_counter = 1
     os.makedirs("./output", exist_ok=True)
 
-    def update_running_tasks(futures):
+    # Count only tasks actually inside process_single_item, not every
+    # submitted-but-unfinished future (otherwise workers=2 shows "Running: 22").
+    running_state = {"count": 0}
+    running_lock = threading.Lock()
+
+    def tracked_process(item):
+        with running_lock:
+            running_state["count"] += 1
+        try:
+            return process_single_item(
+                item, reasoner, prompt_rule, model, progress, request_options=request_options,
+            )
+        finally:
+            with running_lock:
+                running_state["count"] -= 1
+
+    def update_running_tasks():
         while True:
-            running = len([f for f in futures if not f.done()])
+            with running_lock:
+                running = running_state["count"]
             progress.update(running=running)
             time.sleep(0.5)
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_item = {executor.submit(process_single_item, item, reasoner, prompt_rule, model, progress): item for item in items}
-        running_thread = threading.Thread(target=update_running_tasks, args=(future_to_item,), daemon=True)
+        # Submit one request every ``interval`` seconds: tasks still run in
+        # parallel, but the API sees a rolling stream instead of a burst.
+        future_to_item = {}
+        running_thread = threading.Thread(target=update_running_tasks, daemon=True)
         running_thread.start()
+        for position, item in enumerate(items):
+            if position and interval > 0:
+                time.sleep(interval)
+            future_to_item[executor.submit(tracked_process, item)] = item
 
         for future in as_completed(future_to_item):
             try:
                 result = future.result()
                 all_results.append(result)
+                if result.get("error"):
+                    print(f"❌ Item {result.get('index')} failed: {result['error']}")
 
                 # Accumulate statistics
                 if not result.get("error"):
